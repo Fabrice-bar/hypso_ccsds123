@@ -9,6 +9,7 @@ images. Every other parameter stays at the Vorhaug (2024) flight configuration, 
 - `p_sweep.py`: P / local-sum / mode sweep, plus the shared code (image readers, header, engines, verification).
 - `vmax_sweep.py`: ν_max sweep (weight adaptation) at several A* values. It needs `p_sweep.py` and `fast_engine.py` in this folder.
 - `fig413_sweep.py`: Green Book Figure 4-13 study, a (φ', ψ') grid at several added-noise levels shown as expansion heatmaps.
+- `adapt_sweep.py`: initial-adaptation studies: `--study vmin` (Figure 4-10), `--study tinc` (Figure 4-11), `--study fig48` (Figure 4-8).
 - `fast_engine.py`: the model's predictor and hybrid encoder as one compiled (Numba) loop.
   `--verify` checks it bit for bit against the unmodified model in `ccsds123_i2_hlm/`.
 
@@ -72,3 +73,53 @@ Settings the figure does not state, chosen here:
 - wide neighbor, full: the best predictor for HYPSO in the P sweep
 
 The full φ × ψ grid is 256 runs per image, noise level and A*. Use a crop and/or a coarser grid (`--phi 0 2 4 ... --psi 0 2 4 ...`); `--dry-run` prints the run count.
+
+## ν_min and t_inc studies (Green Book Figures 4-8, 4-10, 4-11)
+
+```
+python tools/p_sweep/adapt_sweep.py --study vmin  --model-dir . --images data --verify --out results/adapt_vmin
+python tools/p_sweep/adapt_sweep.py --study tinc  --model-dir . --images data --verify --out results/adapt_tinc
+python tools/p_sweep/adapt_sweep.py --study fig48 --model-dir . --images data --verify --out results/adapt_fig48
+```
+
+Book defaults:
+- φ curves 0..5, with ν_max = 7 − 2^(3−Θ)φ
+- Θ = 3, ψ = 2^Θ − 1
+- A* = 0, 3, 20
+- t_inc = 2^6 in the ν_min study; ν_min = −1 in the t_inc study
+
+HYPSO predictor defaults: P = 3, wide neighbor, full.
+
+Options:
+- `--vmax N` holds ν_max fixed instead of using the rule.
+- `--tinc 2048` runs the ν_min study with your HYPSO t_inc.
+- `--center-crop 64x64` shows the "few samples per band" regime.
+
+## Weight exponent offsets ζ (extends Green Book sec. 4.2.3, Table 4-1)
+
+`zeta_sweep.py` tests per-band weight exponent offsets on HYPSO. It needs the
+`p_sweep.py` that comes with it (its `make_header` now writes the offset table
+into the header); `fast_engine.py` is unchanged.
+
+```
+python tools/p_sweep/zeta_sweep.py --model-dir . --images data --dry-run
+python tools/p_sweep/zeta_sweep.py --model-dir . --images data --stages diag --out results/zeta
+python tools/p_sweep/zeta_sweep.py --model-dir . --images data --verify --out results/zeta
+python tools/p_sweep/zeta_sweep.py --plot-only --out results/zeta
+```
+
+Stages (default all, each resumes from `results.csv`):
+- `diag`: per-band RMS of the central local difference, no compression. A spread
+  across bands under about ×2 means offsets have little to correct.
+- `rule`: ζ_z = round(α·log2(a_z / geometric mean)), α = 0, 0.5, 1, 1.5.
+- `search`: one ζ per band, coordinate descent over bands, 2 passes, on a centred
+  256×256 crop, then validated on the whole image. `--split` searches the
+  directional and spectral offsets separately.
+- `transfer`: leave-one-out tables built from the other images only.
+
+Default profile: P = 3, wide neighbor, full, Θ = 3, φ = 4, ψ = 7, ν = −1..3,
+t_inc = 2^6, A* = 0, 3, 20. One output folder holds one profile.
+
+Cost: the rule stage is 72 full-image encodes. The search is about 8 × 120 = 960
+crop encodes per pass for each image and A*; reduce with `--search-images`,
+`--search-abs-error` or `--search-values -2 -1 0 1 2`.

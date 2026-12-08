@@ -37,8 +37,10 @@ NetCDF (.nc) files, e.g. HYPSO L1a products, are read directly (pip install
 netCDF4). The variable products/dn (raw counts) is used when present; the plan
 printout shows the variable, the dimension -> Y/X/Z mapping and the size, so
 check those once (override with --nc-var / --nc-axes).
-The plan printout shows each image's min..max value; values far above 4095 for
-12-bit HYPSO data usually mean the endianness (le/be) in the name is wrong.
+The plan printout shows each image's min..max value; values near or above 2^D,
+or a range that looks like noise, usually mean the endianness (le/be) in the
+name is wrong. (HYPSO-1 L1a values reach well above 4095: they are not single
+12-bit readings, so D=16 is needed.)
 
 Examples
     # full images, all cores
@@ -557,8 +559,19 @@ def make_header(ny, nx, nz, signed, P, local_sum, mode, fid, D, overrides=None):
     h.set_prediction_bands_num(P)
     h.set_prediction_mode(hd.PredictionMode[mode])
     h.set_local_sum_type(hd.LocalSumType[local_sum])
-    h.set_weight_exponent_offset_flag(hd.WeightExponentOffsetFlag.ALL_ZERO)
-    h.set_weight_exponent_offset_table_flag(hd.WeightExponentOffsetTableFlag.NOT_INCLUDED)
+    # Weight exponent offsets (override "zeta_table": shape (Z, P + 1) in full mode, column 0 =
+    # intra-band offset for the three directional weights, column i = offset for the weight of
+    # band z - i; shape (Z, P) in reduced mode). Only entries i <= min(z, P) are used. A table
+    # that is all zero gives exactly the same header as no table. A non-zero table is written
+    # into the header (4 bits per used entry), so its cost is counted.
+    zeta = v.get("zeta_table")
+    zeta = None if zeta is None or not np.any(np.asarray(zeta)) else np.asarray(zeta, dtype=np.int64)
+    if zeta is None:
+        h.set_weight_exponent_offset_flag(hd.WeightExponentOffsetFlag.ALL_ZERO)
+        h.set_weight_exponent_offset_table_flag(hd.WeightExponentOffsetTableFlag.NOT_INCLUDED)
+    else:
+        h.set_weight_exponent_offset_flag(hd.WeightExponentOffsetFlag.NOT_ALL_ZERO)
+        h.set_weight_exponent_offset_table_flag(hd.WeightExponentOffsetTableFlag.INCLUDED)
     h.set_register_size(v["R"])
     h.set_weight_component_resolution(v["omega"])
     h.set_weight_update_change_interval(v["t_inc"])
@@ -624,6 +637,16 @@ def make_header(ny, nx, nz, signed, P, local_sum, mode, fid, D, overrides=None):
         h.damping_table_array[:] = np.asarray(phi_t, dtype=np.int64)
     if psi_t is not None:
         h.damping_offset_table_array[:] = 0 if lossless else np.asarray(psi_t, dtype=np.int64)
+    if zeta is not None:
+        ncol = P + int(mode == "FULL")
+        if zeta.shape != (nz, ncol):
+            raise ValueError(f"zeta_table must have shape ({nz}, {ncol}) for P={P}, {mode.lower()} mode; got {zeta.shape}")
+        if zeta.min() < -6 or zeta.max() > 5:
+            raise ValueError("weight exponent offsets must be in -6..5")
+        h.set_weight_exponent_offset_table_array_to_default()
+        for z in range(nz):  # unused entries (i > min(z, P)) stay 0
+            n_used = min(z, P) + int(mode == "FULL")
+            h.weight_exponent_offset_table[z, :n_used] = zeta[z, :n_used]
     h.set_accumulator_init_table_to_default()
     h.check_legal_config()
     return h
@@ -712,13 +735,14 @@ def run_job(job):
         "P": job["P"], "local_sum": job["local_sum"], "mode": job["mode"], "is_baseline": int(job["is_baseline"]),
         "ny": ny, "nx": nx, "nz": nz, "header_bits": header_bits, "body_bits": body_bits, "total_bits": total,
         "bps": total / n, "cr_vs_16bit": 16 * n / total, "seconds": round(time.perf_counter() - t0, 1), "rss_mb": round(rss),
-        **distortion_fields(st, job.get("psnr_bits", 12)),
+        **distortion_fields(st, job.get("psnr_bits", 16)),
     }
 
 
 def distortion_fields(st, bits):
     """Reconstruction error of the decoded image (fast engine only; blank otherwise).
-    PSNR uses the sensor's peak 2^bits - 1 (HYPSO-1: 12-bit, so 4095)."""
+    PSNR uses the peak 2^bits - 1 (default bits = 16, the D used for HYPSO).
+    SNR (signal power / MSE) needs no peak value."""
     if st is None:
         return {"max_abs_err": "", "mse": "", "psnr_db": "", "snr_db": ""}
     mse = st["sse"] / st["n"]
@@ -1016,7 +1040,7 @@ def scene_report(images, out_dir, args):
         rows.append({
             "image": name, "lines": Y, "samples": X, "bands": Z,
             "min_dn": int(cube.min()), "max_dn": int(cube.max()), "mean_dn": round(float(cube.mean()), 1),
-            "saturated_pct": round(100 * float(np.mean(cube >= 4095)), 4),
+            "at_max_pct": round(100 * float(np.mean(cube == cube.max())), 4),
             "noise_sigma_dn": round(float(np.median(noise)), 2),
             "corr_adjacent_band": round(float(np.nanmean(corr_band)), 5),
             "corr_along_track": round(float(np.nanmean(corr_line)), 5),
@@ -1088,7 +1112,7 @@ def main():
     ap.add_argument("--rel-error", type=int, default=VORHAUG["R_rel"],
                     help="lossy: relative error limit R* (default 16, Vorhaug). 0 = absolute limit only")
     ap.add_argument("--lossless", action="store_true", help="same as --fidelity lossless")
-    ap.add_argument("--psnr-bits", type=int, default=12, help="sensor bit depth for the PSNR peak 2^bits-1 (HYPSO-1: 12)")
+    ap.add_argument("--psnr-bits", type=int, default=16, help="PSNR peak is 2^bits-1 (default 16 = D)")
     ap.add_argument("--dynamic-range", type=int, default=VORHAUG["D"], help="D in bits (default 16, as Vorhaug)")
     ap.add_argument("--engine", choices=["auto", "fast", "lean"], default="auto",
                     help="fast = compiled engine (needs numba, ~100x faster); lean = the model's own Python code. "
