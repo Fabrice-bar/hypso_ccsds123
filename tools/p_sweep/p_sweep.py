@@ -577,9 +577,33 @@ def make_header(ny, nx, nz, signed, P, local_sum, mode, fid, D, overrides=None):
     h.set_weight_update_change_interval(v["t_inc"])
     h.set_weight_update_initial_parameter(v["nu_min"])
     h.set_weight_update_final_parameter(v["nu_max"])
-    h.set_weight_init_method(hd.WeightInitMethod.DEFAULT)
-    h.set_weight_init_table_flag(hd.WeightInitTableFlag.NOT_INCLUDED)
-    h.set_weight_init_resolution(0)
+    # Custom weight initialisation (override "weight_init_table" = Lambda, shape (Z, P + 3) in
+    # full mode / (Z, P) in reduced mode, Q-bit signed integers; "weight_init_q" = Q, 3..Omega+3;
+    # "weight_init_in_header" = True writes the table into the header (its bits are counted),
+    # False keeps it out of the header, i.e. a table both sides already know).
+    winit = v.get("weight_init_table")
+    if winit is None:
+        h.set_weight_init_method(hd.WeightInitMethod.DEFAULT)
+        h.set_weight_init_table_flag(hd.WeightInitTableFlag.NOT_INCLUDED)
+        h.set_weight_init_resolution(0)
+    else:
+        lam = np.asarray(winit, dtype=np.int64)
+        q = int(v.get("weight_init_q") or 0)
+        ncw = P + 3 * int(mode == "FULL")
+        if lam.shape != (nz, ncw):
+            raise ValueError(f"weight_init_table must have shape ({nz}, {ncw}); got {lam.shape}")
+        if not 3 <= q <= v["omega"] + 3:
+            raise ValueError(f"weight_init_q must be in 3..{v['omega'] + 3}")
+        if lam.min() < -(2 ** (q - 1)) or lam.max() > 2 ** (q - 1) - 1:
+            raise ValueError(f"weight_init_table values must fit {q}-bit signed integers")
+        h.set_weight_init_method(hd.WeightInitMethod.CUSTOM)
+        h.set_weight_init_table_flag(hd.WeightInitTableFlag.INCLUDED if v.get("weight_init_in_header", True)
+                                     else hd.WeightInitTableFlag.NOT_INCLUDED)
+        h.set_weight_init_resolution(q)
+        h.set_weight_init_table_array_to_default()  # zeros; only the used entries are coded
+        for z in range(nz):
+            n_used = min(z, P) + 3 * int(mode == "FULL")
+            h.weight_init_table[z, :n_used] = lam[z, :n_used]
 
     h.set_periodic_error_updating_flag(hd.PeriodicErrorUpdatingFlag.NOT_USED)
     h.set_error_update_period_exponent(0)

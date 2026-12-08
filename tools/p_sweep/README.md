@@ -123,3 +123,38 @@ t_inc = 2^6, A* = 0, 3, 20. One output folder holds one profile.
 Cost: the rule stage is 72 full-image encodes. The search is about 8 × 120 = 960
 crop encodes per pass for each image and A*; reduce with `--search-images`,
 `--search-abs-error` or `--search-values -2 -1 0 1 2`.
+
+## Segmentation and custom weight initialisation (extends Green Book sec. 4.2.6)
+
+`segment_sweep.py` cuts each image into independent segments of H lines (each a
+complete compressed image with its own header) and measures what that costs and
+how much custom initial weights win back. It needs the `fast_engine.py` (version 3,
+custom weights + final-weight export) and `p_sweep.py` that come with it, and Numba.
+
+```
+python tools/p_sweep/segment_sweep.py --model-dir . --images data --dry-run
+python tools/p_sweep/segment_sweep.py --model-dir . --images data --verify --out results/segment
+python tools/p_sweep/segment_sweep.py --model-dir . --images data --stages train transfer --out results/segment
+python tools/p_sweep/segment_sweep.py --model-dir . --images data --from lisbon --out results/segment
+python tools/p_sweep/segment_sweep.py --plot-only --out results/segment
+```
+
+Initialisation methods (`--methods`, default `default prev mission oracle`):
+- `default`: standard default weights in every segment.
+- `prev`: each segment starts from the previous segment's final weights (table in its header).
+- `mission`: fixed table = mean final weights of the other images (not in the header).
+- `mission+prev`: first segment mission, then prev.
+- `oracle`: the image's own whole-image weights; the ceiling, not usable in practice.
+- `--from NAME`: every segment starts from image NAME's whole-image weights.
+
+Stages: `train` (whole images and their halves, default weights, saves final
+weights), `segment` (heights `--heights 4 8 ... 256` plus the whole image),
+`transfer` (every image started from every other image's weights, whole images;
+`--transfer-heights` adds segment heights).
+
+Custom-started segments use ν_min from `--custom-vmin` (default −1 and ν_max) and
+Q from `--q` (default ⌊Ω/2⌋; several values give the Q sweep, `seg_q.png`).
+`--table-in-header` also counts the mission/oracle/from tables in every header.
+Default HYPSO profile and A* = 0, 3, 20 as in `zeta_sweep.py`.
+
+Six full HYPSO images: about 1,150 runs, roughly 4 CPU hours.

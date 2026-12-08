@@ -9,7 +9,7 @@ against the unmodified model before a sweep starts.
 
 Supported (everything p_sweep.py uses): hybrid entropy coder, BI encoding order
 (any sub-frame interleaving depth; BIL is depth 1), full/reduced prediction,
-all four local sums, default weight initialisation, lossless / absolute /
+all four local sums, default or custom weight initialisation, lossless / absolute /
 relative / absolute+relative error limits without periodic updating,
 band-independent or band-dependent damping and offset tables. Anything else
 raises NotImplementedError so it can never be silently wrong.
@@ -20,7 +20,8 @@ only useful for testing).
 
 import numpy as np
 
-VERSION = 2  # 2: compress() also returns distortion statistics
+VERSION = 3  # 2: compress() also returns distortion statistics
+#            3: custom weight initialisation; stats also hold the final weights and bits per line
 
 try:
     from numba import njit
@@ -37,7 +38,7 @@ except ImportError:  # plain-Python fallback, same code
 
 # Indices into the int64 parameter vector passed to the kernel
 (I_Y, I_X, I_Z, I_D, I_SMIN, I_SMAX, I_SMID, I_P, I_C, I_FULL, I_LS, I_FID, I_OMEGA, I_R, I_WMIN, I_WMAX,
- I_THETA, I_UMAX, I_GSTAR, I_G0, I_M, N_PRM) = range(22)
+ I_THETA, I_UMAX, I_GSTAR, I_G0, I_M, I_WCUSTOM, N_PRM) = range(23)
 LS_CODE = {"WIDE_NEIGHBOR_ORIENTED": 0, "NARROW_NEIGHBOR_ORIENTED": 1, "WIDE_COLUMN_ORIENTED": 2, "NARROW_COLUMN_ORIENTED": 3}
 FID_CODE = {"LOSSLESS": 0, "ABSOLUTE_ONLY": 1, "RELATIVE_ONLY": 2, "ABSOLUTE_AND_RELATIVE": 3}
 SYMBOLS = "0123456789ABC"  # low-entropy input symbols; 'X' (escape) is index 13
@@ -193,17 +194,20 @@ def _grow(buf, pos, need_bits):
 
 @njit(cache=True)
 def compress_kernel(img, prm, pstar, rho, wexp, alim, rlim, phi, psi,
-                    child, wval, wlen, fval, flen, limit, thr):
+                    child, wval, wlen, fval, flen, limit, thr, winit):
     """Predictor (BIP order) and hybrid encoder (BI order) fused line by line.
 
     Returns (packed bitstream bytes, number of bits, error code, sum of squared
-    reconstruction errors, max absolute error, sum of squared samples). Error code 0 = ok.
+    reconstruction errors, max absolute error, sum of squared samples, final weights
+    (Z, C), body bit position at the end of each line). Error code 0 = ok.
+    winit (Z, C) holds the initial weights when prm[I_WCUSTOM] == 1.
     """
     Y, X, Z, D = prm[I_Y], prm[I_X], prm[I_Z], prm[I_D]
     smin, smax, smid = prm[I_SMIN], prm[I_SMAX], prm[I_SMID]
     P, C, full, lstype, fid = prm[I_P], prm[I_C], prm[I_FULL], prm[I_LS], prm[I_FID]
     om, R, wmin, wmax, theta = prm[I_OMEGA], prm[I_R], prm[I_WMIN], prm[I_WMAX], prm[I_THETA]
     umax, gstar, g0, M = prm[I_UMAX], prm[I_GSTAR], prm[I_G0], prm[I_M]
+    wcustom = prm[I_WCUSTOM]
     off = 3 if full == 1 else 0
     dyn = np.int64(1) << D
     two_om = np.int64(1) << om
@@ -236,6 +240,7 @@ def compress_kernel(img, prm, pstar, rho, wexp, alim, rlim, phi, psi,
     sse = 0.0  # distortion of the decoder's reconstruction (clipped quantizer bin centre)
     ss2 = 0.0
     maxe = np.int64(0)
+    linepos = np.zeros(Y, dtype=np.int64)
 
     for y in range(Y):
         r = y & 1
@@ -285,7 +290,10 @@ def compress_kernel(img, prm, pstar, rho, wexp, alim, rlim, phi, psi,
 
                 # weights (Predictor.__calculate_weight_vector); uses U and err of t-1,
                 # so it runs before U is overwritten with this t's local differences
-                if t == 1:
+                if t == 1 and wcustom == 1:  # Predictor.__init_weights, custom
+                    for i in range(C):
+                        W[z, i] = winit[z, i]
+                elif t == 1:
                     for i in range(C):
                         W[z, i] = 0
                     if z > 0 and pstar[z] > 0:
@@ -430,7 +438,7 @@ def compress_kernel(img, prm, pstar, rho, wexp, alim, rlim, phi, psi,
                         if k > kmax:
                             k = kmax
                         if k < 2:
-                            return buf, pos, 1, sse, maxe, ss2  # model asserts k >= 2
+                            return buf, pos, 1, sse, maxe, ss2, W, linepos  # model asserts k >= 2
                         pos = _reverse_gpo2(buf, pos, j, k, D, umax)
                     else:  # low-entropy: variable-to-variable code of the selected table
                         ci = -2
@@ -445,23 +453,24 @@ def compress_kernel(img, prm, pstar, rho, wexp, alim, rlim, phi, psi,
                             pos = _reverse_gpo2(buf, pos, j - limit[ci] - 1, 0, D, umax)
                         nxt = child[ci, state[ci], sym]
                         if nxt < 0:
-                            return buf, pos, 2, sse, maxe, ss2  # prefix not in the code table
+                            return buf, pos, 2, sse, maxe, ss2, W, linepos  # prefix not in the code table
                         if wlen[ci, nxt] >= 0:
                             pos = _put_binary_zfill(buf, pos, wval[ci, nxt], wlen[ci, nxt])
                             state[ci] = 0
                         else:
                             state[ci] = nxt
+        linepos[y] = pos
 
     # ------------------------------ image tail ------------------------------
     buf = _grow(buf, pos, 16 * 64 + Z * 70 + 8)
     for i in range(16):
         if flen[i, state[i]] < 0:
-            return buf, pos, 3, sse, maxe, ss2  # no flush word for this prefix
+            return buf, pos, 3, sse, maxe, ss2, W, linepos  # no flush word for this prefix
         pos = _put_binary_zfill(buf, pos, fval[i, state[i]], flen[i, state[i]])
     for z in range(Z):
         pos = _put_binary_zfill(buf, pos, acc[z], 2 + D + gstar)
     pos = _put(buf, pos, 1, 1)
-    return buf, pos, 0, sse, maxe, ss2
+    return buf, pos, 0, sse, maxe, ss2, W, linepos
 
 
 # ----------------------------------------------------------------------------
@@ -477,7 +486,9 @@ def compress(cube, header, consts, M):
     """Compress a (Y, X, Z) integer cube with the settings in a model Header.
 
     M is the dict of imported model modules from p_sweep (hd, pred, henc_tables).
-    Returns (body_bits, packed_bytes, distortion stats).
+    Returns (body_bits, packed_bytes, stats). stats holds the distortion statistics, the
+    final weights ("final_weights", (Z, C) int64, the weights used for the last sample)
+    and "line_end_bits" (body bit position at the end of each line, before the tail).
     """
     hd = M["hd"]
     h = header
@@ -487,8 +498,6 @@ def compress(cube, header, consts, M):
         raise NotImplementedError("only BI (e.g. BIL) sample encoding order")
     if h.periodic_error_updating_flag != hd.PeriodicErrorUpdatingFlag.NOT_USED:
         raise NotImplementedError("periodic error limit updating")
-    if h.weight_init_method != hd.WeightInitMethod.DEFAULT:
-        raise NotImplementedError("custom weight initialisation")
     Y, X, Z = cube.shape
     if consts.lower_sample_limit < 0 and FID_CODE[hd.QuantizerFidelityControlMethod(h.quantizer_fidelity_control_method).name] >= 2:
         # The model computes m = r * s_hat // 2^D without |s_hat|, which goes negative for
@@ -526,6 +535,16 @@ def compress(cube, header, consts, M):
     prm[I_M] = h.sub_frame_interleaving_depth
     if prm[I_M] <= 0:
         raise NotImplementedError("sub-frame interleaving depth must be > 0")
+    Cw = max(C, 1)
+    winit = np.zeros((Z, Cw), dtype=np.int64)
+    if h.weight_init_method == hd.WeightInitMethod.CUSTOM:
+        # Predictor.__init_weights: 2^(Omega+3-Q) * Lambda + ceil(2^(Omega+2-Q) - 1)
+        q, om = int(h.weight_init_resolution), int(p.weight_component_resolution)
+        tab = np.asarray(h.weight_init_table, dtype=np.int64)
+        if C == 0 or tab.shape != (Z, C):
+            raise NotImplementedError("custom weight table shape")
+        winit = tab * (np.int64(1) << (om + 3 - q)) + (((np.int64(1) << (om + 2 - q)) - 1) if q <= om + 2 else 0)
+        prm[I_WCUSTOM] = 1
 
     phi = np.asarray(h.damping_table_array, dtype=np.int64).reshape(-1)
     psi = np.asarray(h.damping_offset_table_array, dtype=np.int64).reshape(-1)
@@ -534,14 +553,15 @@ def compress(cube, header, consts, M):
     if psi.size == 1:
         psi = np.full(Z, psi[0], dtype=np.int64)
     img = cube if cube.dtype.kind in "iu" and cube.dtype.itemsize <= 4 or cube.dtype == np.int64 else cube.astype(np.int64)
-    buf, nbits, code, sse, maxe, ss2 = compress_kernel(
+    buf, nbits, code, sse, maxe, ss2, wfin, linepos = compress_kernel(
         np.ascontiguousarray(img), prm, np.asarray(p.spectral_bands_used, dtype=np.int64),
         np.asarray(p.weight_update_scaling_exponent, dtype=np.int64), wexp,
         np.asarray(p.absolute_error_limits, dtype=np.int64), np.asarray(p.relative_error_limits, dtype=np.int64),
-        phi, psi, child, wval, wlen, fval, flen, limit, thr)
+        phi, psi, child, wval, wlen, fval, flen, limit, thr, np.ascontiguousarray(winit))
     if code:
         raise RuntimeError(f"fast engine stopped: {ERRORS.get(code, code)}")
-    stats = {"sse": float(sse), "max_abs_err": int(maxe), "sum_sq": float(ss2), "n": Y * X * Z}
+    stats = {"sse": float(sse), "max_abs_err": int(maxe), "sum_sq": float(ss2), "n": Y * X * Z,
+             "final_weights": np.array(wfin[:, :C], dtype=np.int64), "line_end_bits": np.array(linepos)}
     return int(nbits), buf[: (int(nbits) + 7) // 8], stats
 
 
