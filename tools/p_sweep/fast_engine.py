@@ -20,8 +20,10 @@ only useful for testing).
 
 import numpy as np
 
-VERSION = 3  # 2: compress() also returns distortion statistics
+VERSION = 4  # 2: compress() also returns distortion statistics
 #            3: custom weight initialisation; stats also hold the final weights and bits per line
+#            4: optional decoded cube (want_recon), maximum-error statistics (m histogram, which
+#               limit binds, bound violations) and a histogram of the predicted sample values
 
 try:
     from numba import njit
@@ -38,7 +40,10 @@ except ImportError:  # plain-Python fallback, same code
 
 # Indices into the int64 parameter vector passed to the kernel
 (I_Y, I_X, I_Z, I_D, I_SMIN, I_SMAX, I_SMID, I_P, I_C, I_FULL, I_LS, I_FID, I_OMEGA, I_R, I_WMIN, I_WMAX,
- I_THETA, I_UMAX, I_GSTAR, I_G0, I_M, I_WCUSTOM, N_PRM) = range(23)
+ I_THETA, I_UMAX, I_GSTAR, I_G0, I_M, I_WCUSTOM, I_RECON, I_PHIST, N_PRM) = range(25)
+MH = 4096  # m histogram bins (m >= MH - 1 counted in the last bin)
+# mstat layout: [0, MH) m histogram; then the counters below (samples with t > 0 only)
+S_REL, S_ABS, S_TIE, S_VIOL, S_N = MH, MH + 1, MH + 2, MH + 3, MH + 4
 LS_CODE = {"WIDE_NEIGHBOR_ORIENTED": 0, "NARROW_NEIGHBOR_ORIENTED": 1, "WIDE_COLUMN_ORIENTED": 2, "NARROW_COLUMN_ORIENTED": 3}
 FID_CODE = {"LOSSLESS": 0, "ABSOLUTE_ONLY": 1, "RELATIVE_ONLY": 2, "ABSOLUTE_AND_RELATIVE": 3}
 SYMBOLS = "0123456789ABC"  # low-entropy input symbols; 'X' (escape) is index 13
@@ -194,13 +199,16 @@ def _grow(buf, pos, need_bits):
 
 @njit(cache=True)
 def compress_kernel(img, prm, pstar, rho, wexp, alim, rlim, phi, psi,
-                    child, wval, wlen, fval, flen, limit, thr, winit):
+                    child, wval, wlen, fval, flen, limit, thr, winit, recon, mstat, phist):
     """Predictor (BIP order) and hybrid encoder (BI order) fused line by line.
 
     Returns (packed bitstream bytes, number of bits, error code, sum of squared
     reconstruction errors, max absolute error, sum of squared samples, final weights
     (Z, C), body bit position at the end of each line). Error code 0 = ok.
     winit (Z, C) holds the initial weights when prm[I_WCUSTOM] == 1.
+    recon (Y, X, Z) receives the decoder's output when prm[I_RECON] == 1; mstat (MH + 8)
+    collects maximum-error statistics; phist (2^D) counts predicted sample values when
+    prm[I_PHIST] == 1. All three are filled in place.
     """
     Y, X, Z, D = prm[I_Y], prm[I_X], prm[I_Z], prm[I_D]
     smin, smax, smid = prm[I_SMIN], prm[I_SMAX], prm[I_SMID]
@@ -208,6 +216,7 @@ def compress_kernel(img, prm, pstar, rho, wexp, alim, rlim, phi, psi,
     om, R, wmin, wmax, theta = prm[I_OMEGA], prm[I_R], prm[I_WMIN], prm[I_WMAX], prm[I_THETA]
     umax, gstar, g0, M = prm[I_UMAX], prm[I_GSTAR], prm[I_G0], prm[I_M]
     wcustom = prm[I_WCUSTOM]
+    want_recon, want_phist = prm[I_RECON], prm[I_PHIST]
     off = 3 if full == 1 else 0
     dyn = np.int64(1) << D
     two_om = np.int64(1) << om
@@ -360,7 +369,21 @@ def compress_kernel(img, prm, pstar, rho, wexp, alim, rlim, phi, psi,
                 elif fid == 2:
                     m = rlim[y, z] * pred // dyn
                 else:
-                    m = min(alim[y, z], rlim[y, z] * pred // dyn)
+                    ma = alim[y, z]
+                    mr = rlim[y, z] * pred // dyn
+                    m = min(ma, mr)
+                    if t > 0:
+                        if mr < ma:
+                            mstat[S_REL] += 1
+                        elif ma < mr:
+                            mstat[S_ABS] += 1
+                        else:
+                            mstat[S_TIE] += 1
+                if t > 0:
+                    mstat[min(m, MH - 1)] += 1
+                    mstat[S_N] += 1
+                    if want_phist == 1:
+                        phist[pred] += 1
 
                 # quantization
                 res = s - pred
@@ -394,7 +417,13 @@ def compress_kernel(img, prm, pstar, rho, wexp, alim, rlim, phi, psi,
                         de = -de
                     if de > maxe:
                         maxe = de
+                    if de > m:
+                        mstat[S_VIOL] += 1
                     sse += float(de) * float(de)
+                    if want_recon == 1:
+                        recon[y, x, z] = cq
+                elif want_recon == 1:
+                    recon[y, x, z] = s
                 ss2 += float(s) * float(s)
 
                 # prediction error and mapped quantizer index
@@ -482,13 +511,23 @@ ERRORS = {1: "high-entropy code parameter k < 2", 2: "low-entropy prefix not in 
 _TABLES = {}
 
 
-def compress(cube, header, consts, M):
+def compress(cube, header, consts, M, want_recon=False, want_pred_hist=False):
     """Compress a (Y, X, Z) integer cube with the settings in a model Header.
 
     M is the dict of imported model modules from p_sweep (hd, pred, henc_tables).
     Returns (body_bits, packed_bytes, stats). stats holds the distortion statistics, the
     final weights ("final_weights", (Z, C) int64, the weights used for the last sample)
     and "line_end_bits" (body bit position at the end of each line, before the tail).
+
+    Version 4 adds, for samples with t > 0 (the first pixel of each band is sent exactly):
+      "m_hist"            counts of the maximum error m (index = m; last bin = m >= 4095)
+      "m_branch"          (relative tighter, absolute tighter, tie) for absolute+relative limits
+      "bound_violations"  samples with |decoded - original| > m (must be 0)
+      "n_pred"            number of samples counted
+      "recon"             want_recon=True: the decoder's output, (Y, X, Z), same dtype as the
+                          cube: the clipped quantizer bin centre s' (t > 0), the sample at t = 0
+      "pred_hist"         want_pred_hist=True and unsigned D <= 24: counts of the predicted
+                          sample value s_hat (index = DN); None otherwise
     """
     hd = M["hd"]
     h = header
@@ -553,15 +592,28 @@ def compress(cube, header, consts, M):
     if psi.size == 1:
         psi = np.full(Z, psi[0], dtype=np.int64)
     img = cube if cube.dtype.kind in "iu" and cube.dtype.itemsize <= 4 or cube.dtype == np.int64 else cube.astype(np.int64)
+    img = np.ascontiguousarray(img)
+    prm[I_RECON] = int(bool(want_recon))
+    recon = np.empty((Y, X, Z), dtype=img.dtype) if want_recon else np.zeros((1, 1, 1), dtype=img.dtype)
+    D = int(consts.dynamic_range_bits)
+    use_ph = bool(want_pred_hist) and consts.lower_sample_limit == 0 and D <= 24
+    prm[I_PHIST] = int(use_ph)
+    phist = np.zeros(1 << D if use_ph else 1, dtype=np.int64)
+    mstat = np.zeros(MH + 8, dtype=np.int64)
     buf, nbits, code, sse, maxe, ss2, wfin, linepos = compress_kernel(
-        np.ascontiguousarray(img), prm, np.asarray(p.spectral_bands_used, dtype=np.int64),
+        img, prm, np.asarray(p.spectral_bands_used, dtype=np.int64),
         np.asarray(p.weight_update_scaling_exponent, dtype=np.int64), wexp,
         np.asarray(p.absolute_error_limits, dtype=np.int64), np.asarray(p.relative_error_limits, dtype=np.int64),
-        phi, psi, child, wval, wlen, fval, flen, limit, thr, np.ascontiguousarray(winit))
+        phi, psi, child, wval, wlen, fval, flen, limit, thr, np.ascontiguousarray(winit), recon, mstat, phist)
     if code:
         raise RuntimeError(f"fast engine stopped: {ERRORS.get(code, code)}")
+    mh = mstat[:MH]
+    last = int(np.flatnonzero(mh)[-1]) + 1 if mh.any() else 1
     stats = {"sse": float(sse), "max_abs_err": int(maxe), "sum_sq": float(ss2), "n": Y * X * Z,
-             "final_weights": np.array(wfin[:, :C], dtype=np.int64), "line_end_bits": np.array(linepos)}
+             "final_weights": np.array(wfin[:, :C], dtype=np.int64), "line_end_bits": np.array(linepos),
+             "m_hist": np.array(mh[:last]), "m_branch": (int(mstat[S_REL]), int(mstat[S_ABS]), int(mstat[S_TIE])),
+             "bound_violations": int(mstat[S_VIOL]), "n_pred": int(mstat[S_N]),
+             "recon": recon if want_recon else None, "pred_hist": phist if use_ph else None}
     return int(nbits), buf[: (int(nbits) + 7) // 8], stats
 
 

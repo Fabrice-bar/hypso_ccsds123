@@ -158,3 +158,37 @@ Q from `--q` (default ⌊Ω/2⌋; several values give the Q sweep, `seg_q.png`).
 Default HYPSO profile and A* = 0, 3, 20 as in `zeta_sweep.py`.
 
 Six full HYPSO images: about 1,150 runs, roughly 4 CPU hours.
+
+## Quantization study, Stage A: uniform limits (plan revision 2, Green Book Figs. 4-24 to 4-29)
+
+`quant_sweep.py` runs Stage A of the quantization study plan on full native cubes:
+the eight-run pilot with its checks, the 16-profile grid on the development
+captures, and the equal-rate comparison. It needs `fast_engine.py` version 4 (adds
+the decoded cube and error-limit statistics), the `p_sweep.py` that came with the
+zeta/segmentation scripts, and Numba.
+
+```
+python tools/p_sweep/quant_sweep.py --model-dir . --images data --dry-run
+python tools/p_sweep/quant_sweep.py --model-dir . --images data --stages quicklook --out results/quant
+python tools/p_sweep/quant_sweep.py --model-dir . --images data --verify --stages pilot --out results/quant
+python tools/p_sweep/quant_sweep.py --model-dir . --images data --windows windows.json --out results/quant
+python tools/p_sweep/quant_sweep.py --plot-only --out results/quant
+```
+
+- `pilot`: LL, A3, R32, A3_R32 on Lisbon and Bangladesh. Checks the header mode, that
+  LL and A3 give exactly the bits of the earlier full-image runs, that no sample breaks
+  |e| <= m, and what the relative limit does (share with m = 0, which limit binds; and,
+  from the lossless run's predicted values, m for every R* before the grid runs). Stops
+  if a check fails (`--ignore-pilot-checks` to go on anyway).
+- `grid`: LL; A* = 1 3 7 15; R* = 16 32 64 128 256; A* = 3 7 15 x R* = 32 128 on
+  Lisbon, Bangladesh, Santarém (`--captures`, `--abs`, `--rel`, `--both-abs`, `--both-rel`).
+- `match`: for each capture and anchor (A3, A7) the relative-only R* and the A*=15 + R*
+  with the same rate (+-2 %), by bisection over R*.
+- `quicklook` (optional): RGB quicklooks with C0 and a coordinate grid, to choose C1.
+
+Metrics against the original DN, whole image, per band and per region (C0 centre
+256 x 256, C1 from `--windows`, masks from `--masks`): bias, RMSE, max |e|, p95/p99 |e|,
+RRMSE, spectral angle (median, p95), m statistics; 400-800 nm scored separately when the
+file has wavelengths. Decoded cubes and compressed files are kept for the pilot runs
+(`--save-recon`). Three development captures: 48 grid runs plus about 100 matching
+encodes, each about 10-15 s on one worker.
