@@ -20,10 +20,11 @@ only useful for testing).
 
 import numpy as np
 
-VERSION = 4  # 2: compress() also returns distortion statistics
+VERSION = 5  # 2: compress() also returns distortion statistics
 #            3: custom weight initialisation; stats also hold the final weights and bits per line
 #            4: optional decoded cube (want_recon), maximum-error statistics (m histogram, which
 #               limit binds, bound violations) and a histogram of the predicted sample values
+#            5: bits per band (band_bits, tail_bits); the bitstream is unchanged
 
 try:
     from numba import njit
@@ -199,7 +200,7 @@ def _grow(buf, pos, need_bits):
 
 @njit(cache=True)
 def compress_kernel(img, prm, pstar, rho, wexp, alim, rlim, phi, psi,
-                    child, wval, wlen, fval, flen, limit, thr, winit, recon, mstat, phist):
+                    child, wval, wlen, fval, flen, limit, thr, winit, recon, mstat, phist, bbits):
     """Predictor (BIP order) and hybrid encoder (BI order) fused line by line.
 
     Returns (packed bitstream bytes, number of bits, error code, sum of squared
@@ -209,6 +210,9 @@ def compress_kernel(img, prm, pstar, rho, wexp, alim, rlim, phi, psi,
     recon (Y, X, Z) receives the decoder's output when prm[I_RECON] == 1; mstat (MH + 8)
     collects maximum-error statistics; phist (2^D) counts predicted sample values when
     prm[I_PHIST] == 1. All three are filled in place.
+    bbits (Z + 1) receives the body bits written for each band (index Z: image-tail bits
+    that belong to no band). Bits are counted where they are written: a low-entropy
+    codeword goes to the band of the sample that completes it.
     """
     Y, X, Z, D = prm[I_Y], prm[I_X], prm[I_Z], prm[I_D]
     smin, smax, smid = prm[I_SMIN], prm[I_SMAX], prm[I_SMID]
@@ -449,9 +453,11 @@ def compress_kernel(img, prm, pstar, rho, wexp, alim, rlim, phi, psi,
             for x in range(X):
                 t = x + y * X
                 for z in range(z0, z1):
+                    p0 = pos
                     j = mqi[x, z]
                     if t == 0:  # first pixel: raw D-bit value
                         pos = _put_binary_zfill(buf, pos, j, D)
+                        bbits[z] += pos - p0
                         continue
                     c_prev = cnt[t - 1]
                     c = cnt[t]
@@ -488,16 +494,22 @@ def compress_kernel(img, prm, pstar, rho, wexp, alim, rlim, phi, psi,
                             state[ci] = 0
                         else:
                             state[ci] = nxt
+                    bbits[z] += pos - p0
         linepos[y] = pos
 
     # ------------------------------ image tail ------------------------------
     buf = _grow(buf, pos, 16 * 64 + Z * 70 + 8)
+    p0 = pos
     for i in range(16):
         if flen[i, state[i]] < 0:
             return buf, pos, 3, sse, maxe, ss2, W, linepos  # no flush word for this prefix
         pos = _put_binary_zfill(buf, pos, fval[i, state[i]], flen[i, state[i]])
+    bbits[Z] += pos - p0
     for z in range(Z):
+        p0 = pos
         pos = _put_binary_zfill(buf, pos, acc[z], 2 + D + gstar)
+        bbits[z] += pos - p0
+    bbits[Z] += 1
     pos = _put(buf, pos, 1, 1)
     return buf, pos, 0, sse, maxe, ss2, W, linepos
 
@@ -528,6 +540,11 @@ def compress(cube, header, consts, M, want_recon=False, want_pred_hist=False):
                           cube: the clipped quantizer bin centre s' (t > 0), the sample at t = 0
       "pred_hist"         want_pred_hist=True and unsigned D <= 24: counts of the predicted
                           sample value s_hat (index = DN); None otherwise
+    Version 5 adds:
+      "band_bits"         (Z,) body bits written for each band (a low-entropy codeword counts
+                          for the band of the sample that completes it)
+      "tail_bits"         body bits of the image tail that belong to no band
+                          (band_bits.sum() + tail_bits == body bits)
     """
     hd = M["hd"]
     h = header
@@ -600,11 +617,12 @@ def compress(cube, header, consts, M, want_recon=False, want_pred_hist=False):
     prm[I_PHIST] = int(use_ph)
     phist = np.zeros(1 << D if use_ph else 1, dtype=np.int64)
     mstat = np.zeros(MH + 8, dtype=np.int64)
+    bbits = np.zeros(Z + 1, dtype=np.int64)
     buf, nbits, code, sse, maxe, ss2, wfin, linepos = compress_kernel(
         img, prm, np.asarray(p.spectral_bands_used, dtype=np.int64),
         np.asarray(p.weight_update_scaling_exponent, dtype=np.int64), wexp,
         np.asarray(p.absolute_error_limits, dtype=np.int64), np.asarray(p.relative_error_limits, dtype=np.int64),
-        phi, psi, child, wval, wlen, fval, flen, limit, thr, np.ascontiguousarray(winit), recon, mstat, phist)
+        phi, psi, child, wval, wlen, fval, flen, limit, thr, np.ascontiguousarray(winit), recon, mstat, phist, bbits)
     if code:
         raise RuntimeError(f"fast engine stopped: {ERRORS.get(code, code)}")
     mh = mstat[:MH]
@@ -613,7 +631,10 @@ def compress(cube, header, consts, M, want_recon=False, want_pred_hist=False):
              "final_weights": np.array(wfin[:, :C], dtype=np.int64), "line_end_bits": np.array(linepos),
              "m_hist": np.array(mh[:last]), "m_branch": (int(mstat[S_REL]), int(mstat[S_ABS]), int(mstat[S_TIE])),
              "bound_violations": int(mstat[S_VIOL]), "n_pred": int(mstat[S_N]),
-             "recon": recon if want_recon else None, "pred_hist": phist if use_ph else None}
+             "recon": recon if want_recon else None, "pred_hist": phist if use_ph else None,
+             "band_bits": bbits[:Z].copy(), "tail_bits": int(bbits[Z])}
+    if int(bbits.sum()) != int(nbits):
+        raise RuntimeError("fast engine: bits per band do not add up to the body bits")
     return int(nbits), buf[: (int(nbits) + 7) // 8], stats
 
 

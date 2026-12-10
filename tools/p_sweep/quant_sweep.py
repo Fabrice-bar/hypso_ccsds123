@@ -237,9 +237,14 @@ def _cube(path, crop):
 
 def overrides_for(job, A, R):
     lossless = (int(A), int(R)) == (0, 0)
-    return {"nu_min": job["vmin"], "nu_max": job["vmax"], "t_inc": job["tinc"], "omega": job["omega"],
-            "theta": job["theta"], "phi": job["phi"], "psi": 0 if lossless else job["psi_lossy"],
-            "D_A": job["D_A"], "D_R": job["D_R"], "R": job["register"]}
+    ov = {"nu_min": job["vmin"], "nu_max": job["vmax"], "t_inc": job["tinc"], "omega": job["omega"],
+          "theta": job["theta"], "phi": job["phi"], "psi": 0 if lossless else job["psi_lossy"],
+          "D_A": job["D_A"], "D_R": job["D_R"], "R": job["register"]}
+    # band-dependent limits (band_sweep.py): A, R are then the largest table values
+    for k in ("a_table", "r_table"):
+        if job.get(k) is not None:
+            ov[k] = job[k]
+    return ov
 
 
 def encode(cube, signed, job, A, R, want_recon=False, want_pred_hist=False):
@@ -423,7 +428,7 @@ def run_job(job):
     whole = region_metrics(F, 0, None)
     vis = region_metrics(F, 0, None, job["vis_bands"], F["sam_vis"]) if job["vis_bands"] is not None else None
     dist = ps.distortion_fields(st, job["psnr_bits"])
-    row = {"image": job["image"], "crop": job["crop"], "profile": profile_name(A, R), "A": A, "R": R,
+    row = {"image": job["image"], "crop": job["crop"], "profile": job.get("profile") or profile_name(A, R), "A": A, "R": R,
            "stage": job["stage"], "header_mode": enc["mode"], "ny": ny, "nx": nx, "nz": nz,
            "header_bits": enc["header_bits"], "body_bits": enc["body_bits"], "total_bits": enc["total"],
            "bps": enc["total"] / (ny * nx * nz), "input_sha1": job.get("sha1") or hashlib.sha1(cube.tobytes()).hexdigest()[:16],
@@ -446,7 +451,31 @@ def run_job(job):
             continue
         region_rows.append({**{k: row[k] for k in KEY}, "region": nm,
                             **{k: fnum(rm[k], 6) for k in REGION_FIELDS if k in rm}})
-    return {"row": row, "regions": region_rows}
+    extra = {}
+    if st.get("band_bits") is not None:  # fast_engine version 5
+        extra["band_bits"] = [int(b) for b in st["band_bits"]]
+        extra["tail_bits"] = int(st["tail_bits"])
+        extra["header_bits"] = enc["header_bits"]
+    if job.get("ratio"):  # band ratio change (band_sweep.py): decoded/original ratio of two bands
+        extra.update(ratio_change(cube, recon, job["ratio"], regions))
+    return {"row": row, "regions": region_rows, "extra": extra}
+
+
+def ratio_change(cube, recon, spec, regions):
+    """Change of a two-band ratio s[num]/s[den] per pixel, in %: decoded ratio / original - 1,
+    over the pixels of spec["region"] (whole image if absent) where both denominators are > 0."""
+    zn, zd = int(spec["num"]), int(spec["den"])
+    on, od = cube[..., zn].astype(np.float64), cube[..., zd].astype(np.float64)
+    rn, rd = recon[..., zn].astype(np.float64), recon[..., zd].astype(np.float64)
+    ok = (od > 0) & (rd > 0) & (on > 0)
+    reg = spec.get("region")
+    if reg and reg in regions:
+        ok &= regions[reg]
+    if not ok.any():
+        return {"ratio_n": 0}
+    q = 100.0 * ((rn[ok] / rd[ok]) / (on[ok] / od[ok]) - 1.0)
+    return {"ratio_n": int(q.size), "ratio_bias_pct": float(q.mean()), "ratio_rms_pct": float(np.sqrt((q * q).mean())),
+            "ratio_p95_pct": float(np.percentile(np.abs(q), 95)), "ratio_max_pct": float(np.abs(q).max())}
 
 
 def search_job(job):
@@ -527,7 +556,7 @@ def verify_job(job):
     same_branch = tuple(st["m_branch"]) == branch
     bound_ok = st["bound_violations"] == 0 and bool((np.abs(rec - c64)[t1] <= mref[t1]).all())
     ok = same_stream and same_recon and same_m and same_pred and same_branch and bound_ok
-    return {"image": job["image"], "profile": profile_name(A, R), "identical": ok,
+    return {"image": job["image"], "profile": job.get("profile") or profile_name(A, R), "identical": ok,
             "detail": {"stream": same_stream, "recon": same_recon, "m": same_m, "pred": same_pred,
                        "branch": same_branch, "bound": bound_ok}}
 

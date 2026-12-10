@@ -223,3 +223,42 @@ RRMSE, spectral angle (median, p95), m statistics; 400-800 nm scored separately 
 file has wavelengths. Decoded cubes and compressed files are kept for the pilot runs
 (`--save-recon`). Three development captures: 48 grid runs plus about 100 matching
 encodes, each about 10-15 s on one worker.
+
+## Quantization study, Stage B: error limits by wavelength (plan revision 2; Green Book 3.2.4.1, 6.4, 4.2.7.1)
+
+`band_sweep.py` gives each band its own absolute limit A_z (and optionally relative limit
+r_z) with the standard's band-dependent error limits (CCSDS 123.0-B-2 4.8.2.1), and judges
+each table against uniform limits at the same rate. Same predictor, cubes, windows and
+masks as Stage A; decoded value s'. Needs `fast_engine.py` version 5 (bits per band) and
+the `p_sweep.py` / `quant_sweep.py` that came with it (band tables in the header).
+
+```
+python tools/p_sweep/band_sweep.py --model-dir . --images data --masks results/regions/masks --tinc 2048 --weak-edge 3 --stages diagnose --out results/quant_b --workers 12
+python tools/p_sweep/band_sweep.py --model-dir . --images data --windows results/regions/windows.json --masks results/regions/masks --tinc 2048 --weak-edge 3 --verify --stage-a results/quant --out results/quant_b --workers 12
+python tools/p_sweep/band_sweep.py --plot-only --out results/quant_b --stage-a results/quant
+```
+
+- `diagnose`: per capture and band: signal percentiles, saturated share (plateau at the
+  cube's maximum, or `--sat-dn`), a noise proxy (robust spread of neighbour differences in
+  the 'sea' mask, the smaller of across- and along-track) and SNR proxies over the sea and
+  over the whole image. `band_stats.csv`, `band_diagnostics.png`. A proxy, not a noise
+  calibration.
+- Band map (`band_map.csv`, frozen: a change needs `--refresh` or a new `--out`):
+  protected = the band nearest each `--protect-nm` (default 490 560) and
+  `--protect-neighbors` (1) on each side; weak only with evidence: `--weak-edge N` (N
+  shortest and N longest bands; 3 = the channels Justo et al. 2023 leave out as noisy),
+  `--weak-nm LO:HI` with `--weak-evidence`, `--weak-rule snr:F` (whole-image SNR proxy);
+  ordinary = the rest.
+- Profiles: references LL A1 A3 A7 A15; W tables `--tables W1=1/3/7 W2=3/7/15`
+  (protected/ordinary/weak) crossed with `--table-rel 0 32 128`; noise-proxy tables
+  `--noise-budgets 3 7` (A_z proportional to the noise proxy, scaled so the log2 rule
+  predicts the rate of uniform A3 / A7); optional `--rz 16/32/64` (r_z by class, alone and
+  with A7).
+- Measured on top of Stage A: bits per band (`bandbits/`), RMSE / RRMSE / max error per
+  class (image and sea), and the change of the 490/560 nm band ratio over the sea
+  (`--ratio-nm`). `band_summary.md` compares every table with the uniform-absolute curve
+  interpolated at the table's rate; `--stage-a` overlays the Stage A relative-only curve
+  (same predictor only).
+
+Three development captures, default profiles: 39 encodes (45 with `--rz`), each about
+10-15 s on one worker.

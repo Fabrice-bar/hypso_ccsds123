@@ -627,6 +627,27 @@ def make_header(ny, nx, nz, signed, P, local_sum, mode, fid, D, overrides=None):
         h.set_quantizer_fidelity_control_method(method.ABSOLUTE_AND_RELATIVE)
     h.set_absolute_error_limit_value(A)  # also fills the per-band table
     h.set_relative_error_limit_value(Rr)
+    # Band-dependent error limits (overrides "a_table" / "r_table": one value per band). The
+    # caller passes fid = (max of a_table, max of r_table) so the fidelity mode and field
+    # widths above are right; the table itself is then written into the header (Z * D_A or
+    # Z * D_R bits), so it counts in the rate.
+    for key, set_method, set_value, get_depth, attr in (
+            ("a_table", h.set_absolute_error_limit_assignment_method, h.set_absolute_error_limit_value,
+             h.get_absolute_error_limit_bit_depth_value, "absolute_error_limit_table"),
+            ("r_table", h.set_relative_error_limit_assignment_method, h.set_relative_error_limit_value,
+             h.get_relative_error_limit_bit_depth_value, "relative_error_limit_table")):
+        tab = v.get(key)
+        if tab is None or lossless or fid[0 if key == "a_table" else 1] == 0:
+            continue
+        tab = np.asarray(tab, dtype=np.int64).reshape(-1)
+        if tab.shape != (nz,):
+            raise ValueError(f"{key} must have one value per band ({nz}); got {tab.shape}")
+        top = 2 ** get_depth() - 1
+        if tab.min() < 0 or tab.max() > top:
+            raise ValueError(f"{key} values must be in 0..{top} for the error-limit field width")
+        set_method(hd.ErrorLimitAssignmentMethod.BAND_DEPENDENT)
+        set_value(int(tab.max()))  # re-creates the table; the values below replace the model's defaults
+        getattr(h, attr)[:] = tab
 
     h.set_sample_representative_resolution(v["theta"])
     # Per-band damping / offset tables (overrides "phi_table" / "psi_table", one value per
