@@ -10,6 +10,8 @@ images. Every other parameter stays at the Vorhaug (2024) flight configuration, 
 - `vmax_sweep.py`: ν_max sweep (weight adaptation) at several A* values. It needs `p_sweep.py` and `fast_engine.py` in this folder.
 - `fig413_sweep.py`: Green Book Figure 4-13 study, a (φ', ψ') grid at several added-noise levels shown as expansion heatmaps.
 - `adapt_sweep.py`: initial-adaptation studies: `--study vmin` (Figure 4-10), `--study tinc` (Figure 4-11), `--study fig48` (Figure 4-8).
+- `quant_sweep.py`: quantization study, Stage A (uniform absolute/relative limits, equal-rate comparison).
+- `make_regions.py`: sea/land/cloud/shoreline masks and C1/C2 windows from the dataset labels, for `quant_sweep.py`.
 - `fast_engine.py`: the model's predictor and hybrid encoder as one compiled (Numba) loop.
   `--verify` checks it bit for bit against the unmodified model in `ccsds123_i2_hlm/`.
 
@@ -185,6 +187,35 @@ python tools/p_sweep/quant_sweep.py --plot-only --out results/quant
 - `match`: for each capture and anchor (A3, A7) the relative-only R* and the A*=15 + R*
   with the same rate (+-2 %), by bisection over R*.
 - `quicklook` (optional): RGB quicklooks with C0 and a coordinate grid, to choose C1.
+
+### Analysis regions from the dataset labels (`make_regions.py`)
+
+The 2022 captures come with sea/land/cloud labels (HYPSO-1 Sea-Land-Cloud Labeled
+Dataset, doi:10.18710/ZR0MVS; uint8, 956 x 684, 0 sea, 1 land, 2 cloud). `make_regions.py`
+turns them into the `--masks` and `--windows` inputs, with a fixed rule on the labels
+only, so no window is picked by looking at compression results:
+
+- masks `<capture>__{sea,land,cloud,shoreline}.npy` (shoreline = sea or land pixels
+  within 3 px of the other class; empty classes skipped);
+- C1 = most shoreline pixels with >= 20 % sea, >= 20 % land, <= 5 % cloud;
+  C2 = open water, highest sea share (>= 90 %, <= 5 % cloud); both start at line >= 32
+  and avoid C0 (and C1) where possible.
+
+With `--images` it first checks the labels' orientation against the cubes as
+`quant_sweep.py` reads them: the correlation of "not sea" with log(NIR 770-800 nm /
+green 540-570 nm), for the labels as stored and each flip, per capture and on average.
+It stops if the labels as stored are not the clear best (`--orientation auto` applies
+the clear best; or name one, e.g. `fliplr`).
+
+```
+python tools/p_sweep/make_regions.py --labels HYPSO_scene_labels_and_PNGs.zip --images data --out results/regions
+python tools/p_sweep/quant_sweep.py --model-dir . --images data --windows results/regions/windows.json --masks results/regions/masks --out results/quant
+```
+
+Outputs: `windows.json`, `masks/`, `regions_summary.csv` (class shares of the image and
+of each window), `regions_info.json` (rule and orientation scores), `regions_overlay.png`
+(the cube's quicklook with sea, shoreline and windows). Masks and windows are in the
+full-image frame: do not combine them with `--crop` or `--center-crop`.
 
 Metrics against the original DN, whole image, per band and per region (C0 centre
 256 x 256, C1 from `--windows`, masks from `--masks`): bias, RMSE, max |e|, p95/p99 |e|,
