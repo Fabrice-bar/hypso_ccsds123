@@ -554,6 +554,10 @@ def make_header(ny, nx, nz, signed, P, local_sum, mode, fid, D, overrides=None):
     h.set_encoding_order_bil()
     h.set_output_word_size(v["word_bytes"])
     h.set_entropy_coder_type(hd.EntropyCoderType.HYBRID)
+    # hybrid coder settings (VORHAUG: U_max 18, gamma* 6, gamma_0 1 = the model's defaults)
+    h.set_unary_length_limit(v["u_max"])
+    h.set_rescaling_counter_size(v["gamma_star"])
+    h.set_initial_count_exponent(v["gamma_0"])
 
     h.set_sample_representative_flag(hd.SampleRepresentativeFlag.INCLUDED)
     h.set_prediction_bands_num(P)

@@ -262,3 +262,55 @@ python tools/p_sweep/band_sweep.py --plot-only --out results/quant_b --stage-a r
 
 Three development captures, default profiles: 39 encodes (45 with `--rz`), each about
 10-15 s on one worker.
+
+## Quantization study, Stages C and D: frozen profiles on held-out captures (`transfer_sweep.py`)
+
+`freeze` writes `frozen_profiles.json`: LL, A3 and your chosen relative-only, combined uniform
+and wavelength profile, with every table stored by wavelength, the band map, the predictor
+settings and the development results. `run` encodes the held-out captures with exactly those
+profiles (tables mapped to each capture's wavelengths, `mapping.csv`), adds 'valid' and
+'saturated' masks from a saturation plateau, and saves per-block statistics; `report` compares
+each profile with A3 on the held-out captures (95 % block bootstrap, 64 × 64 blocks) next to the
+development captures, ranks per region, and the pass checks.
+
+```
+python tools/p_sweep/transfer_sweep.py --stages freeze --stage-a results/quant --stage-b results/quant_b --relative R32 --combined A3_R128 --wavelength W1 --frozen results/frozen_profiles.json
+python tools/p_sweep/transfer_sweep.py --model-dir . --images data --frozen results/frozen_profiles.json --captures doha finnmark --masks results/regions/masks --windows results/regions/windows.json --verify --out results/transfer_c --workers 12
+python tools/p_sweep/transfer_sweep.py --model-dir . --images data --frozen results/frozen_profiles.json --captures adelaide --crop 0:500,: --verify --out results/transfer_d --workers 12
+```
+
+## Study 16: entropy coders (`coder_sweep.py`, `coders.py`; Green Book 4.3)
+
+One predictor run per capture and quantizer profile (fast engine v6 returns the mapped
+quantizer indices), then every coder setting costed exactly from them by `coders.py`:
+hybrid (γ*, U_max, γ0, order), sample-adaptive (γ*, U_max, γ0, K) and block-adaptive
+(J × BIL/BSQ/BIP). `--verify` compares `coders.py` with the model's own three encoders.
+Settings are chosen on the development captures and checked on Doha and Finnmark.
+
+```
+python tools/p_sweep/coder_sweep.py --model-dir . --images data --verify --frozen results/frozen_profiles.json --out results/coders --workers 12
+```
+
+## Study 17: candidates against the flight configuration (`final_compare.py`)
+
+The Vorhaug (2024) flight profile and the candidate profiles on the same full cubes, quantizer
+profiles and rate accounting; saving per capture against the baseline.
+
+```
+python tools/p_sweep/final_compare.py --model-dir . --images data --predictors vorhaug h1qbase final=h1qbase:gamma_star=6 --frozen results/frozen_profiles.json --verify --out results/final --workers 12
+```
+
+## Decode check (`ccsds_decode.py`)
+
+Decodes compressed files without the original image: the header is read by the model's own
+reader (and written back to check it), the hybrid coder is decoded backwards by new code
+(the tail gives the final accumulators and flush words; each rescaling bit lets the
+accumulators run back, and they must arrive at their start values), and the fast engine's
+predictor runs on the decoded values. Shows that the stream alone gives the reported s′. Not
+independent of the predictor arithmetic: an external decoder remains the stronger check.
+
+```
+python tools/p_sweep/transfer_sweep.py ... --save-recon --out results/transfer_c --workers 12
+python tools/p_sweep/ccsds_decode.py --model-dir . --results results/transfer_c
+```
+About 20 s per full cube. Writes `decode_check.json` in that folder; the summaries pick it up.

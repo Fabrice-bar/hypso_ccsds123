@@ -240,6 +240,10 @@ def overrides_for(job, A, R):
     ov = {"nu_min": job["vmin"], "nu_max": job["vmax"], "t_inc": job["tinc"], "omega": job["omega"],
           "theta": job["theta"], "phi": job["phi"], "psi": 0 if lossless else job["psi_lossy"],
           "D_A": job["D_A"], "D_R": job["D_R"], "R": job["register"]}
+    # hybrid coder settings (final_compare.py); absent = the VORHAUG values
+    for k in ("u_max", "gamma_star", "gamma_0"):
+        if job.get(k) is not None:
+            ov[k] = int(job[k])
     # band-dependent limits (band_sweep.py): A, R are then the largest table values
     for k in ("a_table", "r_table"):
         if job.get(k) is not None:
@@ -458,7 +462,51 @@ def run_job(job):
         extra["header_bits"] = enc["header_bits"]
     if job.get("ratio"):  # band ratio change (band_sweep.py): decoded/original ratio of two bands
         extra.update(ratio_change(cube, recon, job["ratio"], regions))
+    if job.get("block"):  # spatial-block statistics for block-bootstrap uncertainty (transfer_sweep.py)
+        np.savez_compressed(out / "blocks" / f"{rid}.npz", **block_stats(cube, recon, int(job["block"]),
+                                                                          job.get("ratio"), regions))
     return {"row": row, "regions": region_rows, "extra": extra}
+
+
+def block_stats(cube, recon, B, ratio=None, regions=None):
+    """Per B x B spatial block (all bands): sample count, squared error, squared relative
+    error over samples > 0 and their count, summed spectral angle and valid-pixel count, and
+    (ratio given) the summed squared band-ratio change in % with its pixel count. Partial
+    blocks at the right and bottom edges are dropped. Blocks are the units of the bootstrap."""
+    Y, X, Z = cube.shape
+    ny, nx = Y // B, X // B
+    out = {"B": np.int64(B), "n": np.zeros((ny, nx)), "sse": np.zeros((ny, nx)), "rel2": np.zeros((ny, nx)),
+           "nrel": np.zeros((ny, nx)), "sam": np.zeros((ny, nx)), "nsam": np.zeros((ny, nx))}
+    if ratio:
+        out["r2"], out["nr"] = np.zeros((ny, nx)), np.zeros((ny, nx))
+        reg = regions.get(ratio.get("region")) if regions and ratio.get("region") else None
+    for i in range(ny):
+        o = cube[i * B:(i + 1) * B, :nx * B].astype(np.float64)
+        r = recon[i * B:(i + 1) * B, :nx * B].astype(np.float64)
+        e2 = (o - r) ** 2
+        pos = o > 0
+        rel = np.where(pos, e2 / np.where(pos, o, 1.0) ** 2, 0.0)
+        ang = _sam(o, r)
+        for j in range(nx):
+            sl = slice(j * B, (j + 1) * B)
+            out["n"][i, j] = e2[:, sl].size
+            out["sse"][i, j] = e2[:, sl].sum()
+            out["rel2"][i, j] = rel[:, sl].sum()
+            out["nrel"][i, j] = pos[:, sl].sum()
+            a = ang[:, sl]
+            ok = np.isfinite(a)
+            out["sam"][i, j] = a[ok].sum()
+            out["nsam"][i, j] = ok.sum()
+            if ratio:
+                zn, zd = int(ratio["num"]), int(ratio["den"])
+                on, od, rn, rd = o[:, sl, zn], o[:, sl, zd], r[:, sl, zn], r[:, sl, zd]
+                ok = (od > 0) & (rd > 0) & (on > 0)
+                if reg is not None:
+                    ok &= reg[i * B:(i + 1) * B, j * B:(j + 1) * B]
+                c = 100 * ((rn[ok] / rd[ok]) / (on[ok] / od[ok]) - 1)
+                out["r2"][i, j] = (c * c).sum()
+                out["nr"][i, j] = ok.sum()
+    return out
 
 
 def ratio_change(cube, recon, spec, regions):

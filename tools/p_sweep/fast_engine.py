@@ -20,11 +20,13 @@ only useful for testing).
 
 import numpy as np
 
-VERSION = 5  # 2: compress() also returns distortion statistics
+VERSION = 6  # 2: compress() also returns distortion statistics
 #            3: custom weight initialisation; stats also hold the final weights and bits per line
 #            4: optional decoded cube (want_recon), maximum-error statistics (m histogram, which
 #               limit binds, bound violations) and a histogram of the predicted sample values
 #            5: bits per band (band_bits, tail_bits); the bitstream is unchanged
+#            6: optional mapped quantizer indices delta (want_delta), for costing other entropy
+#               coders on the same predictor output; the bitstream is unchanged
 
 try:
     from numba import njit
@@ -41,7 +43,7 @@ except ImportError:  # plain-Python fallback, same code
 
 # Indices into the int64 parameter vector passed to the kernel
 (I_Y, I_X, I_Z, I_D, I_SMIN, I_SMAX, I_SMID, I_P, I_C, I_FULL, I_LS, I_FID, I_OMEGA, I_R, I_WMIN, I_WMAX,
- I_THETA, I_UMAX, I_GSTAR, I_G0, I_M, I_WCUSTOM, I_RECON, I_PHIST, N_PRM) = range(25)
+ I_THETA, I_UMAX, I_GSTAR, I_G0, I_M, I_WCUSTOM, I_RECON, I_PHIST, I_DELTA, N_PRM) = range(26)
 MH = 4096  # m histogram bins (m >= MH - 1 counted in the last bin)
 # mstat layout: [0, MH) m histogram; then the counters below (samples with t > 0 only)
 S_REL, S_ABS, S_TIE, S_VIOL, S_N = MH, MH + 1, MH + 2, MH + 3, MH + 4
@@ -200,7 +202,7 @@ def _grow(buf, pos, need_bits):
 
 @njit(cache=True)
 def compress_kernel(img, prm, pstar, rho, wexp, alim, rlim, phi, psi,
-                    child, wval, wlen, fval, flen, limit, thr, winit, recon, mstat, phist, bbits):
+                    child, wval, wlen, fval, flen, limit, thr, winit, recon, mstat, phist, bbits, dout):
     """Predictor (BIP order) and hybrid encoder (BI order) fused line by line.
 
     Returns (packed bitstream bytes, number of bits, error code, sum of squared
@@ -221,6 +223,7 @@ def compress_kernel(img, prm, pstar, rho, wexp, alim, rlim, phi, psi,
     umax, gstar, g0, M = prm[I_UMAX], prm[I_GSTAR], prm[I_G0], prm[I_M]
     wcustom = prm[I_WCUSTOM]
     want_recon, want_phist = prm[I_RECON], prm[I_PHIST]
+    want_delta = prm[I_DELTA]
     off = 3 if full == 1 else 0
     dyn = np.int64(1) << D
     two_om = np.int64(1) << om
@@ -445,6 +448,11 @@ def compress_kernel(img, prm, pstar, rho, wexp, alim, rlim, phi, psi,
                 else:
                     mqi[x, z] = 2 * aq - 1
 
+        if want_delta == 1:  # mapped quantizer indices of line y (t = 0: the raw D-bit value)
+            for x in range(X):
+                for z in range(Z):
+                    dout[y, x, z] = mqi[x, z]
+
         # ------------------------------ encoder, line y (BI order) ------------------------------
         buf = _grow(buf, pos, X * Z * (2 * (D + umax) + 70))
         for ii in range(n_i):
@@ -523,7 +531,7 @@ ERRORS = {1: "high-entropy code parameter k < 2", 2: "low-entropy prefix not in 
 _TABLES = {}
 
 
-def compress(cube, header, consts, M, want_recon=False, want_pred_hist=False):
+def compress(cube, header, consts, M, want_recon=False, want_pred_hist=False, want_delta=False):
     """Compress a (Y, X, Z) integer cube with the settings in a model Header.
 
     M is the dict of imported model modules from p_sweep (hd, pred, henc_tables).
@@ -545,6 +553,10 @@ def compress(cube, header, consts, M, want_recon=False, want_pred_hist=False):
                           for the band of the sample that completes it)
       "tail_bits"         body bits of the image tail that belong to no band
                           (band_bits.sum() + tail_bits == body bits)
+    Version 6 adds:
+      "delta"             want_delta=True: the mapped quantizer indices delta_z(t), (Y, X, Z),
+                          uint16 for D <= 16 else uint32 (at t = 0 the value the coder sends raw in
+                          D bits); None otherwise
     """
     hd = M["hd"]
     h = header
@@ -618,11 +630,14 @@ def compress(cube, header, consts, M, want_recon=False, want_pred_hist=False):
     phist = np.zeros(1 << D if use_ph else 1, dtype=np.int64)
     mstat = np.zeros(MH + 8, dtype=np.int64)
     bbits = np.zeros(Z + 1, dtype=np.int64)
+    prm[I_DELTA] = int(bool(want_delta))
+    ddt = np.uint16 if consts.dynamic_range_bits <= 16 else np.uint32
+    dout = np.empty((Y, X, Z), dtype=ddt) if want_delta else np.zeros((1, 1, 1), dtype=ddt)
     buf, nbits, code, sse, maxe, ss2, wfin, linepos = compress_kernel(
         img, prm, np.asarray(p.spectral_bands_used, dtype=np.int64),
         np.asarray(p.weight_update_scaling_exponent, dtype=np.int64), wexp,
         np.asarray(p.absolute_error_limits, dtype=np.int64), np.asarray(p.relative_error_limits, dtype=np.int64),
-        phi, psi, child, wval, wlen, fval, flen, limit, thr, np.ascontiguousarray(winit), recon, mstat, phist, bbits)
+        phi, psi, child, wval, wlen, fval, flen, limit, thr, np.ascontiguousarray(winit), recon, mstat, phist, bbits, dout)
     if code:
         raise RuntimeError(f"fast engine stopped: {ERRORS.get(code, code)}")
     mh = mstat[:MH]
@@ -632,7 +647,7 @@ def compress(cube, header, consts, M, want_recon=False, want_pred_hist=False):
              "m_hist": np.array(mh[:last]), "m_branch": (int(mstat[S_REL]), int(mstat[S_ABS]), int(mstat[S_TIE])),
              "bound_violations": int(mstat[S_VIOL]), "n_pred": int(mstat[S_N]),
              "recon": recon if want_recon else None, "pred_hist": phist if use_ph else None,
-             "band_bits": bbits[:Z].copy(), "tail_bits": int(bbits[Z])}
+             "band_bits": bbits[:Z].copy(), "tail_bits": int(bbits[Z]), "delta": dout if want_delta else None}
     if int(bbits.sum()) != int(nbits):
         raise RuntimeError("fast engine: bits per band do not add up to the body bits")
     return int(nbits), buf[: (int(nbits) + 7) // 8], stats
