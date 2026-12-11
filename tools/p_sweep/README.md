@@ -317,6 +317,22 @@ Other settings: `--param vmax --values 0-9`, `--param tinc --values 16,64,256,10
 The label class "cloud" is cloud or overexposed (sun glint counts). Only Lisbon and Finnmark
 have cloud windows at 95 %; Adelaide has no usable labels.
 
+## Tile check: one profile vs class tiles (`tile_compare.py`)
+
+Splits each capture into square tiles (256, 128, 64 pixels; edge tiles keep their size), labels
+every tile with its majority class from the masks and compresses each tile as its own image.
+Compares the whole image with one profile (`--base`, default h1qbase) against tiles with that
+profile (cost of splitting), tiles with the profile of their class (the class idea) and tiles
+with whichever profile is smallest (upper bound). Class profiles are picked automatically from
+`class_sweep.py` folders (`--from`): per setting and class, the value with the lowest mean rate
+above best. Headers and padding of every tile are counted.
+
+```
+python tools/p_sweep/tile_compare.py --model-dir . --images data --masks results/regions/masks --from results/class_P results/class_P256 results/class_structure results/class_structure256 results/class_vmax results/class_vmax256 results/class_vmin results/class_vmin256 results/class_tinc results/class_tinc256 results/class_phi results/class_phi256 results/class_psi results/class_psi256 --verify --out results/tiles --workers 12
+```
+Outputs `tile_summary.md` (class profiles, rate per variant, splitting cost / class gain / net,
+quality check, tile counts) and `tile_B.png`. About 9,000 encodes for five captures.
+
 ## Decode check (`ccsds_decode.py`)
 
 Decodes compressed files without the original image: the header is read by the model's own
