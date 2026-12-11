@@ -300,6 +300,23 @@ profiles and rate accounting; saving per capture against the baseline.
 python tools/p_sweep/final_compare.py --model-dir . --images data --predictors vorhaug h1qbase final=h1qbase:gamma_star=6 --frozen results/frozen_profiles.json --verify --out results/final --workers 12
 ```
 
+## Class check: best predictor setting for water, land and cloud (`class_sweep.py`)
+
+Cuts one class-pure window per class (sea, land, cloud) from each capture's label masks
+(highest class share, same size for all classes of a capture, at least 95 % pure), compresses
+each window as its own image and sweeps one predictor setting around a base profile. The
+summary gives the best value per class, what per-class settings would save against one common
+value per capture, and how that compares with tuning per capture.
+
+```
+python tools/p_sweep/class_sweep.py --model-dir . --images data --masks results/regions/masks --param P --values 0-15 --verify --out results/class_P --workers 12
+python tools/p_sweep/class_sweep.py --model-dir . --images data --masks results/regions/masks --param structure --verify --out results/class_structure --workers 12
+```
+Other settings: `--param vmax --values 0-9`, `--param tinc --values 16,64,256,1024,2048`,
+`--param phi --values 0-7`, `--param vmin --values=-6-2`; `--base vorhaug` or `nbr=vorhaug:...`.
+The label class "cloud" is cloud or overexposed (sun glint counts). Only Lisbon and Finnmark
+have cloud windows at 95 %; Adelaide has no usable labels.
+
 ## Decode check (`ccsds_decode.py`)
 
 Decodes compressed files without the original image: the header is read by the model's own
