@@ -21,6 +21,11 @@ Search accounting
   --score mean averages the per-image rates, including headers and padding.
   No compressed streams or reconstructed images are stored.
 
+  The measurements/ checkpoints stay available while a run is in progress
+  or paused. After all requested work and reports succeed, the script removes
+  its checkpoints unless you pass --keep-measurements. Use --report-only
+  for finished runs. It uses the saved logs and never removes checkpoints.
+
   Each method and seed gets its own search history. A duplicate SA proposal
   may revisit a previous state but costs no new slot. The shared disk cache
   across all searches and sweeps encodes a given effective profile only once.
@@ -503,6 +508,7 @@ def manifest(args, info, start, compare):
         "log_every",
         "hypso_five",
         "no_plots",
+        "keep_measurements",
     }
     return dict(
         format_version=3,
@@ -527,6 +533,9 @@ def prepare(out, spec, resume):
     if resume:
         if not meta.is_file() or json.loads(meta.read_text(encoding="utf-8")) != spec:
             raise ValueError("Cannot resume. Data, settings, model, environment or script changed.")
+        session = out / "last_session.json"
+        if session.exists() and json.loads(session.read_text(encoding="utf-8")).get("finalized"):
+            raise ValueError("This run is complete. Use --report-only to regenerate its reports.")
     elif out.exists() and any(out.iterdir()):
         raise ValueError(f"{out} is not empty. Use a new --out or --resume with identical settings.")
     out.mkdir(parents=True, exist_ok=True)
@@ -553,6 +562,7 @@ class Broker:
         self.lock = threading.Lock()
         self.info = [dict(s, staged=str(Path(scratch) / f"{i}.npy")) for i, s in enumerate(info)]
         self.pending = {}
+        self.profile_ids = set()
         self.horizon = max(y * x - 2 - x for y, x, _ in (s["shape"] for s in info))
         self.max_p = min(15, max(s["shape"][2] for s in info) - 1)
         self.fresh = 0
@@ -583,6 +593,7 @@ class Broker:
         key = self.identifier(x)
         path = self.a.out / "measurements" / (key + ".json")
         with self.lock:
+            self.profile_ids.add(key)
             if key in self.pending:
                 return self.pending[key]
             if path.exists():
@@ -639,6 +650,22 @@ class Broker:
                         flush=True,
                     )
         return rows
+
+
+def remove_checkpoints(out, profile_ids):
+    """Remove only the cache entries used by this run, leaving unrelated files intact."""
+    folder = out / "measurements"
+    try:
+        if folder.is_symlink() or folder.resolve() != out.resolve() / "measurements":
+            print(f"Warning: skipped checkpoint cleanup for linked directory {folder}.", file=sys.stderr)
+            return
+        for key in profile_ids:
+            (folder / f"{key}.json").unlink(missing_ok=True)
+        if not any(folder.iterdir()):
+            folder.rmdir()
+        print(f"Cleared checkpoints for {len(profile_ids):,} profiles.")
+    except OSError as exc:
+        print(f"Warning: results are complete but checkpoint cleanup was incomplete: {exc}", file=sys.stderr)
 
 
 class Monitor:
@@ -1520,13 +1547,17 @@ def coverage_report(out, opts, rows_by_method, plots):
 
 
 def report(out, plots=True):
+    """Return the number of distinct profiles in a finished report, or None if incomplete."""
     meta = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
     if meta.get("format_version") != 3:
         raise ValueError("Use the corresponding script version for this results folder.")
     opts = meta["settings"]
     if meta["compare"]:
-        table(out / "comparison.csv", read_rows(out / f"seed_{opts['seeds'][0]}" / "per_scene.csv"))
+        rows = read_rows(out / f"seed_{opts['seeds'][0]}" / "per_scene.csv")
+        table(out / "comparison.csv", rows)
         print("Fixed profiles compared against the reference. Positive saved_percent means fewer bits.")
+        if len(rows) == (len(meta["compare"]) + 1) * len(meta["scenes"]):
+            return len({r["profile_id"] for r in rows})
         return
     methods = ["sa", "random"] if opts["method"] == "both" else [opts["method"]]
     traces, curves, summaries, matched, winners = {}, {}, [], [], {}
@@ -1634,6 +1665,8 @@ def report(out, plots=True):
             write_json(out / "best_overall.json", overall)
             write_json(out / "best_min_theta.json", dict(overall, x=overall["x_min_theta"]))
     savings = redundancy_report(out, rows_by_method, states, sweeps, len(meta["scenes"]), plots)
+    # Count effective profiles from the logs. The checkpoint directory is temporary.
+    measured = savings["distinct_effective_profiles_including_sweeps"]
     write_json(
         out / "summary.json",
         dict(
@@ -1644,7 +1677,7 @@ def report(out, plots=True):
             search_complete=completed,
             sweeps=sweeps,
             redundancy=savings,
-            distinct_measured_profiles=sum(1 for _ in (out / "measurements").glob("*.json")),
+            distinct_measured_profiles=measured,
             logical_evaluations=sum(r["evaluations"] for r in summaries),
         ),
     )
@@ -1664,6 +1697,10 @@ def report(out, plots=True):
         f"{savings['search_distinct_effective_profiles']:,}, extra sweep profiles "
         f"{savings['sweep_additional_profiles']:,}."
     )
+    if completed and not winners:
+        print("No feasible profile found. There is no winner to sweep.")
+    if completed and (not winners or opts["no_sweeps"] or sweeps.get("complete")):
+        return measured
 
 
 def figures(out, opts, traces, curves, common, methods):
@@ -1926,6 +1963,9 @@ def arguments():
     p.add_argument("--out", type=Path, help="new output directory")
     p.add_argument("--resume", action="store_true", help="replay completed evaluations from identical run")
     p.add_argument(
+        "--keep-measurements", action="store_true", help="retain per-profile checkpoints after success"
+    )
+    p.add_argument(
         "--dry-run", action="store_true", help="inspect selected inputs and budget, no compression"
     )
     p.add_argument("--verify", action="store_true", help="run synthetic reference checks before the study")
@@ -2067,24 +2107,29 @@ def execute(a, info, start, compare, scratch, began):
                     paused = not sweep["complete"]
         finally:
             signal.signal(signal.SIGINT, old)
-    write_json(
-        a.out / "last_session.json",
-        dict(
-            ended_utc=datetime.now(timezone.utc).isoformat(),
-            wall_seconds=perf_counter() - began,
-            workers_requested=a.workers,
-            worker_processes_used=len(b.pids),
-            new_profile_encodes=b.fresh,
-            new_image_encodes=b.fresh * len(info),
-            previous_profiles=b.prior,
-            paused=paused,
-        ),
+    paused = paused or b.stop.is_set()
+    session = dict(
+        ended_utc=datetime.now(timezone.utc).isoformat(),
+        wall_seconds=perf_counter() - began,
+        workers_requested=a.workers,
+        worker_processes_used=len(b.pids),
+        new_profile_encodes=b.fresh,
+        new_image_encodes=b.fresh * len(info),
+        previous_profiles=b.prior,
+        paused=paused,
     )
-    report(a.out, not a.no_plots)
+    write_json(a.out / "last_session.json", session)
+    reported = report(a.out, not a.no_plots)
     if paused:
         print("PAUSED. Repeat the same command with --resume. The wall-time allowance resets per invocation.")
-    else:
-        print("Finished. See", a.out)
+        return
+    if reported != len(b.profile_ids):
+        raise ValueError("Incomplete report or profile count mismatch. Checkpoints retained for --resume.")
+    # Mark success before pruning so an accidental --resume cannot truncate the logs.
+    write_json(a.out / "last_session.json", dict(session, finalized=True))
+    if not a.keep_measurements:
+        remove_checkpoints(a.out, b.profile_ids)
+    print("Finished. See", a.out)
 
 
 def main():
