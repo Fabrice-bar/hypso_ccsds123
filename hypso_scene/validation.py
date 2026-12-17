@@ -1,5 +1,7 @@
 """Apply frozen training winners to new regions, and account for every full-scene sample."""
 
+from statistics import fmean
+
 from .search import ENC
 from .tiles import GROUPS, spread
 
@@ -8,11 +10,25 @@ def saving(reference, cost):
     return 100 * (reference - cost) / reference
 
 
-def check(engine, fold, scene, tiles, profiles, shape):
+def whole_cost(engine, scene, shape, x):
+    h, w, z = shape
+    entire = dict(y=0, x=0, h=h, w=w, scene=scene, samples=h * w * z)
+    return engine.evaluate([entire], x)[0]
+
+
+def measure_reference(engine, shapes, reference):
+    """Re-encode each acquisition before SA and cache the results by scene, geometry and X."""
+    rows = []
+    for scene, shape in shapes.items():
+        counts = whole_cost(engine, scene, shape, reference["x"])[reference["encoder"]]
+        h, w, z = shape
+        rows.append(dict(scene=scene, samples=h * w * z, bps=counts["bits"] / (h * w * z), **counts))
+    return dict(profile=reference, scenes=rows, mean_bps=fmean(r["bps"] for r in rows))
+
+
+def check(engine, fold, scene, tiles, profiles, shape, reference=None):
     a = engine.a
-    results = {
-        k: [] for k in ("heldout", "encoders", "validation_tiles", "validation", "full", "tile_rates")
-    }
+    results = {k: [] for k in ("heldout", "encoders", "validation_tiles", "validation", "full", "tile_rates")}
     tests = []
     for c in GROUPS:
         pool = [t for t in tiles if t["actual"] == c and t["split"] in ("test", "pool")]
@@ -105,9 +121,12 @@ def check(engine, fold, scene, tiles, profiles, shape):
         return results
     H, W, Z = shape
     all_samples = H * W * Z
-    entire = dict(y=0, x=0, h=H, w=W, scene=scene, samples=all_samples)
-    whole_cost = engine.evaluate([entire], base["x"])[0]
-    whole = whole_cost[base["encoder"]]
+    # The learned global profile stays independent of the optional historical comparator.
+    fold_cost = whole_cost(engine, scene, shape, base["x"])
+    fold_whole = fold_cost[base["encoder"]]
+    whole_profile = reference or base
+    whole_rates = whole_cost(engine, scene, shape, reference["x"]) if reference else fold_cost
+    whole = whole_rates[whole_profile["encoder"]]
     shared = engine.evaluate(tiles, base["x"])
     routed = {}
     for k, p in profiles.items():
@@ -167,12 +186,21 @@ def check(engine, fold, scene, tiles, profiles, shape):
             routing_bits=side,
             header_bits=total(rows, "header_bits"),
             padding_bits=total(rows, "padding_bits"),
-            whole_encoder=base["encoder"],
+            whole_encoder=whole_profile["encoder"],
             whole_header_bits=whole["header_bits"],
             whole_padding_bits=whole["pad_bits"],
             max_abs_error=max(r["max_abs_error"] for r in rows),
             whole_max_abs_error=whole["max_abs_error"],
-            **{f"whole_{e}_bps": whole_cost[e]["bits"] / all_samples for e in ENC},
+            **{f"whole_{e}_bps": whole_rates[e]["bits"] / all_samples for e in ENC},
         )
     )
+    if reference:
+        results["full"][0].update(
+            whole_source="archived_sa",
+            fold_whole_encoder=base["encoder"],
+            fold_whole_bits=fold_whole["bits"],
+            fold_whole_bps=fold_whole["bits"] / all_samples,
+            fold_whole_max_abs_error=fold_whole["max_abs_error"],
+            saving_vs_fold_whole_pct=saving(fold_whole["bits"], u),
+        )
     return results

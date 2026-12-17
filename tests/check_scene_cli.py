@@ -85,6 +85,73 @@ def run(model):
             "CLI, pooled training, lossless, partial tiles, resume, rescore and plots passed."
         )
 
+        # A fixed comparator must never become the starting point or a training candidate.
+        common[common.index("pooled")] = "loo"
+        common[common.index("--abs-error") + 1] = "3"
+        common.append("--rescore-all")
+        baseline = invoke("loo")
+        winner = dict(
+            A=3,
+            method="sa",
+            feasible=True,
+            seed=101,
+            id=17,
+            x=dict(
+                P=1,
+                mode="FULL",
+                local_sum="WIDE_NEIGHBOR_ORIENTED",
+                nu_min=0,
+                nu_max=4,
+                t_inc=32,
+                omega=15,
+                phi=1,
+                psi=2,
+                theta=2,
+            ),
+        )
+        (base / "best_sa.json").write_text(json.dumps(winner))
+        opts = ["--whole-sa", "best_sa.json"]
+        # A mismatched rate must prevent even the first fold from starting.
+        fail = subprocess.run(
+            [*common, *opts, "--expect-whole-bps", "0.1", "--out", "wrong"],
+            cwd=base,
+            capture_output=True,
+            text=True,
+        )
+        assert fail.returncode and "Whole-image rate mismatch" in fail.stderr
+        assert not (base / "wrong" / "search.csv").exists()
+        reference = json.loads((base / "wrong" / "whole_reference.json").read_text())
+        assert reference["profile"]["x"] == winner["x"]
+        fixed = invoke("fixed", *opts, "--expect-whole-bps", str(reference["mean_bps"]))
+        for f in (
+            "profiles.csv",
+            "search.csv",
+            "validation_tiles.csv",
+            "tile_rates.csv",
+        ):
+            assert rows(baseline, f) == rows(fixed, f), f
+        for name, fold in json.loads((fixed / "profiles.json").read_text()).items():
+            assert name not in fold["train"] and fold["test"] == [name]
+        for orig, now, ref in zip(
+            rows(baseline, "full.csv"),
+            rows(fixed, "full.csv"),
+            reference["scenes"],
+            strict=True,
+        ):
+            assert now["scene"] == ref["scene"] == orig["scene"]
+            assert (
+                now["whole_encoder"] == "hybrid"
+                and int(now["whole_bits"]) == ref["bits"]
+            )
+            assert now["fold_whole_bits"] == orig["whole_bits"]
+            assert now["saving_vs_fold_whole_pct"] == orig["saving_vs_whole_pct"]
+            assert now["adaptive_bits"] == orig["adaptive_bits"]
+        invoke("fixed", "--report-only")
+        assert (fixed / "full_image.png").exists()
+        print(
+            "LOO separation, archived full-image SA comparison and rate guard passed."
+        )
+
 
 if __name__ == "__main__":
     args = argparse.ArgumentParser(description=__doc__)

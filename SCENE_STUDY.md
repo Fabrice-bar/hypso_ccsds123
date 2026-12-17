@@ -37,6 +37,30 @@ python -u hypso_scene_anneal.py --images data --five --mode loo --abs-error 10 -
 | `pooled` | One shared set from the training areas in all images | Held-out area in each image |
 | `loo` | All other acquisitions, repeated for each test image | All complete tiles in the excluded acquisition |
 
+### Use a previous full-image SA winner
+
+Point `--whole-sa` at the original full-image Hybrid run's `best_sa.json`. For example, from the repository root with the five data pairs and a saved A=3 run, use
+
+```sh
+python -u hypso_scene_anneal.py --images data --five --mode loo --abs-error 3 --budget 750 --seeds 11 22 33 44 --workers 12 --train-per-class 6 --rescore-all --verify --whole-sa results/sa_full_A3_5000/best_sa.json --out results/scene_A3_loo_60k
+```
+
+The script checks the error bound, preserves the archived X (including theta) and encodes each complete cube with the archived profile and Hybrid encoder before starting the search. It records per-image bit counts and the profile in `whole_reference.json`. To reproduce a run on the same images, add `--expect-whole-bps` followed by the **unrounded** `mean_bps` from the original record. The script stops before training if the arithmetic mean differs by more than 1e-10 bits/sample. Inspection alone skips encoding. Omit `--no-full` when supplying a reference.
+
+The example schedules 5 folds × 4 targets × 4 seeds × 750 slots = 60,000 proposals including calibration and initial profiles. This is a fixed search budget. Runtime depends on the hardware and cache hits. The archived winner is used only for comparison. If it was selected on all five images, it has seen the test image in each fold. Use the separate fold comparison to assess transfer to unseen images.
+
+| Column in `full.csv` | What it measures with `--whole-sa` |
+| --- | --- |
+| `whole_bps` | One stream using the archived SA winner |
+| `fold_whole_bps` | One stream using the common profile selected on the four training images' tiles |
+| `tiled_bps` | Independent tiles using that same common profile |
+| `adaptive_bps` | Independent tiles using class profiles with the common profile as fallback |
+| `saving_vs_whole_pct` | Adaptive savings against the archived winner |
+| `saving_vs_fold_whole_pct` | Adaptive savings against the fold's single stream |
+| `saving_vs_tiled_pct` | Savings from switching profiles with the tiling held fixed |
+
+For the pooled results, see `scores.full` in `COMPLETE.json`. The corresponding savings fields are `vs_whole_pct`, `vs_fold_whole_pct` and `vs_tiled_pct`.
+
 ## Add images
 
 Omit `--five` to include every matching acquisition. One folder or several can follow `--images`. Supply `--masks labels` to search a separate mask folder. Missing or duplicate matches trigger an error unless `--skip-unlabeled` explicitly skips missing masks in directory mode. The following optional example adds Fagradalsfjall and Christchurch to the original set.
@@ -65,7 +89,7 @@ NetCDF input uses the unscaled unsigned `products/dn` variable and its named dim
 3. Simulated annealing minimizes bits per sample. The v3 variables are P, prediction mode, local sum, nu_min, nu_max, t_inc, omega, phi and psi. Theta stays at 4. Psi is zero for `--abs-error 0`. The driver imports v3 proposals, validity checks, and equivalence keys. Each chain starts at the v3 reference, calibrates a temperature from proposal costs and cools geometrically to 1% of its initial temperature. No separate random search, reheats, early stopping or post-search sweeps run here. The best score found is a candidate, with no guarantee of a global optimum.
 4. Every proposed predictor produces one set of mapped indices. Compare the Hybrid, Sample-Adaptive and Block-Adaptive entropy coders on those same indices, and minimize over the three rates. Each selected profile has one fixed encoder. The Hybrid payload comes from the fast engine. The other two use exact code-length counters. All include their own model header and 64-bit alignment. The code checks the maximum encoder-side reconstruction error. It records neither SAM nor RMSE. It measures compression size only, with no decoding, throughput or FPGA resource test.
 5. The reference plus each chain's best candidate form a common shortlist. Every target, including the global one, can choose any finalist. By default, the search sample determines the winner. With `--rescore-all` the whole training area determines the winner. This extra step can change every profile without sampling more X values.
-6. Compare frozen profiles on the same unseen tiles. The full-image test compares one global stream, independent tiles with that same global profile, and tiles routed by class. The single-stream profile is the global winner from tile training. It receives no separate full-image optimization. Within and pooled full-image rates include training and guard areas. Only leave-one-out keeps the entire evaluated acquisition out of training.
+6. Compare frozen profiles on the same unseen tiles. The full-image test compares one global stream, independent tiles with that same global profile, and tiles routed by class. By default the single stream uses the global winner from tile training. The optional `--whole-sa` comparison adds a second single stream using an archived winner. Within and pooled full-image rates include training and guard areas. Leave-one-out excludes the entire evaluated acquisition from the fold's training.
 
 The fixed settings are unsigned 16-bit DN, BIL, R = 64, eight-byte output words, default weights, no offsets and constant absolute error. The coder settings include U_max = 18, gamma_star = 6, gamma_0 = 1, Hybrid initial accumulator 8, sample K = 0, and block J = 32 with unrestricted options and a 4,096 reference interval. These internal coder parameters are held fixed. See `manifest.json` for exact settings, input hashes and source hashes.
 
@@ -103,7 +127,7 @@ The default `--budget 48 --seeds 11 22` means 96 proposal slots per target per f
 
 ## Checks and data attribution
 
-Run these in the repository root after extraction. The first uses synthetic inputs. The second exercises the command line with artificial lossless cubes, partial edge tiles, cached resume, finalist rescoring and plots. The self-test above compares the three coder lengths to the reference model.
+Run these in the repository root. The first uses synthetic inputs. The second exercises the command line with artificial cubes, partial edge tiles, cached resume, finalist rescoring, plots, fold separation and the archived reference rate check. The self-test above compares the three coder lengths to the reference model.
 
 ```sh
 python -m unittest discover -s tests -p test_components.py

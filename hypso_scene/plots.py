@@ -315,31 +315,43 @@ def _full(out):
     rows = sorted(_rows(out / "full.csv"), key=lambda r: r["scene"])
     if not rows:
         return
+    archived = "fold_whole_bps" in rows[0]
+    if archived:
+        columns = {
+            "whole_bps": "Whole image\narchived SA",
+            "fold_whole_bps": "Whole image\nfold global",
+            "tiled_bps": "Tiles\nfold global",
+            "adaptive_bps": "Tiles\nclass profiles",
+            "saving_vs_tiled_pct": "Savings vs\ntiled fold global",
+            "saving_vs_fold_whole_pct": "Savings vs\nwhole fold global",
+            "saving_vs_whole_pct": "Savings vs\nwhole archived SA",
+        }
+        note = (
+            "The first four columns give bits/sample. Savings compare class tiles with each baseline. "
+            "The archived SA profile may have been trained on the test image."
+        )
+    else:
+        columns = {
+            "whole_bps": "Whole\nglobal",
+            "tiled_bps": "Tiled\nglobal",
+            "adaptive_bps": "Tiled\nadaptive",
+            "saving_vs_tiled_pct": "Savings vs\ntiled global",
+            "saving_vs_whole_pct": "Savings vs\nwhole global",
+        }
+        note = (
+            "The first three columns give bits/sample. "
+            "Savings compare adaptive tiles with each baseline on the same full image."
+        )
     h = 2.15 + 0.53 * (len(rows) + 1)
-    fig = _frame(
-        12.3,
-        h,
-        "Full-image rates and the cost of tiling",
-        "The first three columns give bits/sample. Savings compare adaptive tiles with each baseline on the same full image.",
-    )
-    ax = fig.add_axes([0.255, 0.60 / h, 0.715, 1 - 2.08 / h])
-    _cells(
-        ax,
-        [_label(r["scene"]) for r in rows] + ["Mean across images"],
-        [
-            "Whole\nglobal",
-            "Tiled\nglobal",
-            "Tiled\nadaptive",
-            "Savings vs\ntiled global",
-            "Savings vs\nwhole global",
-        ],
-    )
-    keys = ("whole_bps", "tiled_bps", "adaptive_bps", "saving_vs_tiled_pct", "saving_vs_whole_pct")
-    peaks = {k: max(abs(float(r[k])) for r in rows) for k in keys[-2:]}
+    fig = _frame(16.5 if archived else 12.3, h, "Full-image rates and the cost of tiling", note)
+    left = 0.19 if archived else 0.255
+    ax = fig.add_axes([left, 0.60 / h, 0.97 - left, 1 - 2.08 / h])
+    _cells(ax, [_label(r["scene"]) for r in rows] + ["Mean across images"], list(columns.values()))
+    peaks = {k: max(abs(float(r[k])) for r in rows) for k in columns if k.endswith("_pct")}
     for i, row in enumerate([*rows, None]):
-        for j, key in enumerate(keys):
+        for j, key in enumerate(columns):
             val = float(row[key]) if row else _mean(rows, key)
-            if j < 3:
+            if key not in peaks:
                 _cell(ax, j, i, f"{val:.5f}", highlight=row is None)
             else:
                 _cell(ax, j, i, _signed(val), score=val, peak=peaks[key], highlight=row is None)

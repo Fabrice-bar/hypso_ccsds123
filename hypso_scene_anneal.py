@@ -10,11 +10,13 @@ import csv
 import hashlib
 import importlib
 import json
+import math
 import os
 import platform
 import sys
 import time
 from collections import Counter, defaultdict
+from dataclasses import asdict
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -25,21 +27,17 @@ os.environ.setdefault("MPLBACKEND", "Agg")
 import numpy as np
 from hypso_scene import codec, data, tiles
 from hypso_scene.search import Engine, dump, optimize, table
-from hypso_scene.validation import check, saving
+from hypso_scene.validation import check, measure_reference, saving
 
 
 def arguments():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument(
-        "--model-dir", type=Path, default=Path("."), help="hypso_ccsds123 root with v3 and tools"
-    )
+    p.add_argument("--model-dir", type=Path, default=Path("."), help="hypso_ccsds123 root with v3 and tools")
     src = p.add_mutually_exclusive_group()
     src.add_argument(
         "--images", type=Path, nargs="+", help="one or more folders or *-l1a.nc files (default data)"
     )
-    src.add_argument(
-        "--pairs", type=Path, help="CSV with scene,cube,mask columns and paths relative to CSV"
-    )
+    src.add_argument("--pairs", type=Path, help="CSV with scene,cube,mask columns and paths relative to CSV")
     p.add_argument(
         "--masks", type=Path, nargs="+", help="one or more mask folders (default alongside images)"
     )
@@ -65,17 +63,16 @@ def arguments():
     p.add_argument(
         "--saturation-dn", type=int, default=35013, help="near-saturation if any band reaches this DN"
     )
-    p.add_argument(
-        "--max-saturated", type=float, default=0.01, help="higher tile fractions route to global"
-    )
-    p.add_argument(
-        "--gap", type=int, default=1, help="complete guard rows or columns between train and test"
-    )
+    p.add_argument("--max-saturated", type=float, default=0.01, help="higher tile fractions route to global")
+    p.add_argument("--gap", type=int, default=1, help="complete guard rows or columns between train and test")
     p.add_argument(
         "--train-per-class", type=int, default=2, help="maximum training tiles per class per capture"
     )
     p.add_argument(
-        "--test-per-class", type=int, default=0, help="maximum validation tiles per class per image, 0=all"
+        "--test-per-class",
+        type=int,
+        default=0,
+        help="maximum validation tiles per class per image, 0=all",
     )
     p.add_argument("--split-seed", type=int, default=7)
     p.add_argument("--abs-error", type=int, default=10)
@@ -90,6 +87,17 @@ def arguments():
     p.add_argument("--workers", type=int, default=4)
     p.add_argument("--start", type=Path, help="optional v3 start JSON at the selected A")
     p.add_argument(
+        "--whole-sa",
+        type=Path,
+        metavar="BEST_SA_JSON",
+        help="fixed full-image SA winner from a previous Hybrid run, used only for comparison",
+    )
+    p.add_argument(
+        "--expect-whole-bps",
+        type=float,
+        help="verify the re-encoded whole-image mean against this rate before starting SA",
+    )
+    p.add_argument(
         "--rescore-all",
         action="store_true",
         help="select winners on all training tiles after the small-sample SA searches",
@@ -101,7 +109,10 @@ def arguments():
     )
     p.add_argument("--no-full", action="store_true", help="skip full-scene accounting")
     p.add_argument(
-        "--frame-bits", type=int, default=32, help="assumed framing per independent tile for both methods"
+        "--frame-bits",
+        type=int,
+        default=32,
+        help="assumed framing per independent tile for both methods",
     )
     p.add_argument("--route-bits", type=int, default=0, help="additional signaling per adaptive tile")
     p.add_argument("--out", type=Path)
@@ -113,12 +124,8 @@ def arguments():
         "--inspect", action="store_true", help="check masks, splits, previews and planned budget only"
     )
     p.add_argument("--no-plots", action="store_true")
-    p.add_argument(
-        "--report-only", action="store_true", help="recreate summary charts from saved CSV files"
-    )
-    p.add_argument(
-        "--resume", action="store_true", help="replay the same interrupted run using saved costs"
-    )
+    p.add_argument("--report-only", action="store_true", help="recreate summary charts from saved CSV files")
+    p.add_argument("--resume", action="store_true", help="replay the same interrupted run using saved costs")
     p.add_argument("--keep-checkpoints", action="store_true")
     a = p.parse_args()
     a.model_dir = a.model_dir.resolve()
@@ -126,6 +133,12 @@ def arguments():
         return a
     if not a.out:
         p.error("--out is required")
+    if a.whole_sa and a.no_full:
+        p.error("--whole-sa requires full-image accounting. Remove --no-full.")
+    if a.expect_whole_bps is not None and (
+        not a.whole_sa or not math.isfinite(a.expect_whole_bps) or a.expect_whole_bps <= 0
+    ):
+        p.error("--expect-whole-bps requires --whole-sa and a finite positive rate.")
     if a.pairs and (a.five or a.masks or a.skip_unlabeled):
         p.error("--pairs already selects all cubes and masks")
     if a.resume and a.inspect:
@@ -155,6 +168,34 @@ def hash_file(p):
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def load_reference(a, v3):
+    """Use the unmodified SA winner, including its original coefficient resolution."""
+    raw = a.whole_sa.read_bytes()
+    record = json.loads(raw.decode("utf-8-sig"))
+    if not isinstance(record, dict) or record.get("method") != "sa" or record.get("feasible") is not True:
+        raise ValueError("--whole-sa expects a feasible best_sa.json from a full-image SA run.")
+    if record.get("A") != a.abs_error:
+        raise ValueError(f"Whole-image SA winner has A={record.get('A')}, expected A={a.abs_error}.")
+    # Earlier full-image runs used the fixed Hybrid encoder and omitted this field.
+    if record.get("encoder", "hybrid") != "hybrid":
+        raise ValueError("--whole-sa supports the Hybrid full-image experiment.")
+    x = record.get("x")
+    if not isinstance(x, dict) or set(x) != set(v3.X.__dataclass_fields__):
+        raise ValueError("Whole-image SA winner needs the complete X vector.")
+    return dict(
+        source=a.whole_sa.name,
+        sha256=hashlib.sha256(raw).hexdigest(),
+        method="sa",
+        seed=record.get("seed"),
+        id=record.get("id"),
+        A=a.abs_error,
+        encoder="hybrid",
+        x=asdict(v3.X(**x).check(a.abs_error)),
+        archived_mean_bps=record.get("mean_bps"),
+        expected_mean_bps=a.expect_whole_bps,
+    )
 
 
 def provenance(a, info):
@@ -188,11 +229,15 @@ def provenance(a, info):
         "report_only",
         "log_every",
         "start",
+        "whole_sa",
+        "expect_whole_bps",
+        "reference",
         "reuse_search",
     }
     config = {k: v for k, v in vars(a).items() if k not in omit}
     return dict(
         settings=config,
+        whole_reference=a.reference,
         inputs=info,
         codec=codec.SETTINGS,
         start_sha256=hash_file(a.start) if a.start else None,
@@ -300,12 +345,15 @@ def prepare(a, scratch):
         )
         del cube
     folds = list(tiles.folds(all_tiles, a))
-    targets = sum(len(tiles.groups(all_tiles, train)) for _, train, _ in folds)
+    training = [tiles.groups(all_tiles, train) for _, train, _ in folds]
+    targets = sum(map(len, training))
+    tile_jobs = sum(len(group) for groups in training for group in groups.values())
     print(
         f"{targets} targets × {len(a.seeds)} seeds × {a.budget} = "
         f"{targets * len(a.seeds) * a.budget} search slots. Three encoders per proposal.",
         flush=True,
     )
+    print(f"{tile_jobs * len(a.seeds) * a.budget:,} training tile evaluations before caching.", flush=True)
     spec = provenance(a, info)
     m = a.out / "manifest.json"
     if a.resume:
@@ -321,7 +369,11 @@ def prepare(a, scratch):
         for s, cpath, mpath in tiles.pairs(a):
             c = np.load(sources[s], mmap_mode="r") if sources else data.load_cube(cpath)
             preview(
-                a.out, s, c, data.load_mask(mpath, c.shape[:2], a.mask_codes, a.mask_layout), all_tiles[s]
+                a.out,
+                s,
+                c,
+                data.load_mask(mpath, c.shape[:2], a.mask_codes, a.mask_layout),
+                all_tiles[s],
             )
             del c
     return all_tiles, folds, sources, {s["scene"]: s["shape"] for s in info}
@@ -353,6 +405,15 @@ def run(a):
             raise ValueError("No saved search in --out")
         charts(a.out)
         return
+    a.reference = None
+    if not a.inspect or a.whole_sa:
+        sys.path.insert(0, str(a.model_dir))
+        v3 = importlib.import_module("hypso_anneal_v3")
+        if Path(v3.__file__).resolve() != a.model_dir / "hypso_anneal_v3.py":
+            raise ValueError("Wrong v3 module loaded.")
+        if a.whole_sa:
+            a.reference = load_reference(a, v3)
+            print("Fixed full-image SA reference:", a.reference, flush=True)
     if (a.out / "COMPLETE.json").exists():
         raise ValueError("Already complete. Use --report-only or choose a new --out.")
     if not a.resume and a.out.exists() and any(a.out.iterdir()):
@@ -364,10 +425,6 @@ def run(a):
         if a.inspect:
             print("Inspection complete.")
             return
-        sys.path.insert(0, str(a.model_dir))
-        v3 = importlib.import_module("hypso_anneal_v3")
-        if Path(v3.__file__).resolve() != a.model_dir / "hypso_anneal_v3.py":
-            raise ValueError("Wrong v3 module loaded.")
         start = v3.read_x(a.start, a.abs_error).grid() if a.start else v3.X(psi=14 if a.abs_error else 0)
         history_source = load_history(a, v3)
         codec.setup(str(a.model_dir))
@@ -376,13 +433,25 @@ def run(a):
             print("Reference checks:", checks, flush=True)
             dump(a.out / "verification.json", checks)
         # Warm the compiled functions once, before starting the shared worker pool.
-        from dataclasses import asdict
-
         codec.measure(np.zeros((4, 5, 6), dtype=np.uint16), asdict(start), a.abs_error)
         engine = Engine(a, paths)
         winners = {}
         outputs = defaultdict(list)
         try:
+            if a.reference:
+                reference = measure_reference(engine, shapes, a.reference)
+                dump(a.out / "whole_reference.json", reference)
+                print(
+                    f"Fixed Hybrid SA full-image mean: {reference['mean_bps']:.12f} bits/sample",
+                    flush=True,
+                )
+                if a.expect_whole_bps is not None and not math.isclose(
+                    reference["mean_bps"], a.expect_whole_bps, abs_tol=1e-10, rel_tol=0
+                ):
+                    raise ValueError(
+                        f"Whole-image rate mismatch, expected {a.expect_whole_bps}. "
+                        "Check the archive, dataset and codec. Search has not started."
+                    )
             for fold, train, test in folds:
                 print(f"Optimizing {fold} on {len(train)} acquisition(s)", flush=True)
                 groups = tiles.groups(all_tiles, train)
@@ -408,7 +477,7 @@ def run(a):
                     )
                 for s in test:
                     print("Validating", s, flush=True)
-                    parts = check(engine, fold, s, all_tiles[s], profiles, shapes[s])
+                    parts = check(engine, fold, s, all_tiles[s], profiles, shapes[s], a.reference)
                     for k, rows in parts.items():
                         outputs[k].extend(rows)
                     print("Holdout gain %.4f%%" % parts["validation"][0]["saving_pct"], flush=True)
@@ -437,6 +506,12 @@ def run(a):
                 vs_tiled_pct=saving(total("tiled_bits"), total("adaptive_bits")),
                 vs_whole_pct=saving(total("whole_bits"), total("adaptive_bits")),
             )
+            if a.reference:
+                scores["full"].update(
+                    whole_source="archived_sa",
+                    whole_mean_bps=reference["mean_bps"],
+                    vs_fold_whole_pct=saving(total("fold_whole_bits"), total("adaptive_bits")),
+                )
         if not a.no_plots:
             charts(a.out)
         summary = dict(
