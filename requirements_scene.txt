@@ -1,0 +1,6 @@
+# Additional packages for the scene study in the existing v3 environment.
+numpy
+numba
+bitarray
+h5py
+matplotlib
